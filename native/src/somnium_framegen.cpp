@@ -817,6 +817,40 @@ bool FsrFrameGenEngine::SubmitHudLessColorFromD3D12(
     return true;
 }
 
+namespace {
+D3D12_RESOURCE_STATES FfxStateToD3D12State(uint32_t ffxState)
+{
+    switch (ffxState)
+    {
+    case FFX_API_RESOURCE_STATE_UNORDERED_ACCESS:
+        return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    case FFX_API_RESOURCE_STATE_COMPUTE_READ:
+        return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    case FFX_API_RESOURCE_STATE_PIXEL_READ:
+        return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    case FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ:
+        return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    case FFX_API_RESOURCE_STATE_COPY_SRC:
+        return D3D12_RESOURCE_STATE_COPY_SOURCE;
+    case FFX_API_RESOURCE_STATE_COPY_DEST:
+        return D3D12_RESOURCE_STATE_COPY_DEST;
+    case FFX_API_RESOURCE_STATE_GENERIC_READ:
+        return D3D12_RESOURCE_STATE_GENERIC_READ;
+    case FFX_API_RESOURCE_STATE_INDIRECT_ARGUMENT:
+        return D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    case FFX_API_RESOURCE_STATE_PRESENT:
+        return D3D12_RESOURCE_STATE_PRESENT;
+    case FFX_API_RESOURCE_STATE_RENDER_TARGET:
+        return D3D12_RESOURCE_STATE_RENDER_TARGET;
+    case FFX_API_RESOURCE_STATE_DEPTH_ATTACHMENT:
+        return D3D12_RESOURCE_STATE_DEPTH_WRITE;
+    case FFX_API_RESOURCE_STATE_COMMON:
+    default:
+        return D3D12_RESOURCE_STATE_COMMON;
+    }
+}
+} // namespace
+
 ffxReturnCode_t FsrFrameGenEngine::PresentCallback(ffxCallbackDescFrameGenerationPresent* params, void* userCtx)
 {
     auto* self = static_cast<FsrFrameGenEngine*>(userCtx);
@@ -826,6 +860,51 @@ ffxReturnCode_t FsrFrameGenEngine::PresentCallback(ffxCallbackDescFrameGeneratio
     if (self->antiLag2_)
     {
         self->antiLag2_->SetFrameGenFrameType(params->isGeneratedFrame);
+    }
+
+    auto* cmdList = static_cast<ID3D12GraphicsCommandList*>(params->commandList);
+    auto* srcRes = static_cast<ID3D12Resource*>(params->currentBackBuffer.resource);
+    auto* dstRes = static_cast<ID3D12Resource*>(params->outputSwapChainBuffer.resource);
+    if (cmdList && srcRes && dstRes && srcRes != dstRes)
+    {
+        const D3D12_RESOURCE_STATES srcOrig = FfxStateToD3D12State(params->currentBackBuffer.state);
+        const D3D12_RESOURCE_STATES dstOrig = FfxStateToD3D12State(params->outputSwapChainBuffer.state);
+
+        D3D12_RESOURCE_BARRIER pre[2]{};
+        UINT preCount = 0;
+        if (srcOrig != D3D12_RESOURCE_STATE_COPY_SOURCE)
+        {
+            pre[preCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            pre[preCount].Transition.pResource = srcRes;
+            pre[preCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            pre[preCount].Transition.StateBefore = srcOrig;
+            pre[preCount].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            ++preCount;
+        }
+        if (dstOrig != D3D12_RESOURCE_STATE_COPY_DEST)
+        {
+            pre[preCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            pre[preCount].Transition.pResource = dstRes;
+            pre[preCount].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            pre[preCount].Transition.StateBefore = dstOrig;
+            pre[preCount].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            ++preCount;
+        }
+        if (preCount > 0)
+            cmdList->ResourceBarrier(preCount, pre);
+
+        cmdList->CopyResource(dstRes, srcRes);
+
+        if (preCount > 0)
+        {
+            D3D12_RESOURCE_BARRIER post[2]{};
+            for (UINT i = 0; i < preCount; ++i)
+            {
+                post[i] = pre[i];
+                std::swap(post[i].Transition.StateBefore, post[i].Transition.StateAfter);
+            }
+            cmdList->ResourceBarrier(preCount, post);
+        }
     }
     return FFX_API_RETURN_OK;
 }
@@ -928,11 +1007,13 @@ void FsrFrameGenEngine::ConfigureForPresent(
         hudLessFfx = MakeColorFfxResource(latestHudLess, FFX_API_RESOURCE_STATE_COMMON);
     }
 
+    const bool usePresentCallback = enableNow && antiLag2_ && antiLag2_->IsActive();
+
     ffxConfigureDescFrameGeneration cfg{};
     cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
     cfg.swapChain = swapChain;
-    cfg.presentCallback = nullptr;
-    cfg.presentCallbackUserContext = nullptr;
+    cfg.presentCallback = usePresentCallback ? &PresentCallback : nullptr;
+    cfg.presentCallbackUserContext = usePresentCallback ? this : nullptr;
     cfg.frameGenerationCallback = &FrameGenDispatchCallback;
     cfg.frameGenerationCallbackUserContext = this;
     cfg.frameGenerationEnabled = enableNow;

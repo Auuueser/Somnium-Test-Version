@@ -680,8 +680,9 @@ private:
             }
         }
 
-        // Configure FSR 3 Frame Generation for this Present (presentCallback=nullptr; Anti-Lag 2 DX11 runs cleanly on Native DX11)
+        // Configure FSR 3 Frame Generation for this Present (paired with Anti-Lag 2 DX12 MarkEndOfFrameRendering + SetFrameGenFrameType)
         runtime_->FrameGen().ConfigureForPresent(inner_.Get(), desc_.Width, desc_.Height, desc_.Format);
+        runtime_->AntiLag2().MarkEndOfFrameRendering();
 
         UINT presentFlags = flags & ~DXGI_PRESENT_ALLOW_TEARING;
         if (allowTearing_ && syncInterval == 0)

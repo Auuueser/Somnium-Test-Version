@@ -787,11 +787,24 @@ bool SomniumRuntime::EnsureDx11SidecarReady(ID3D11Device* dev11, ID3D11DeviceCon
 
     if (enableAntiLag2_)
     {
-        antiLag2_.InitializeDx11();
+        if (proxyActive_ && !disableSwapChainProxy_)
+        {
+            // Presentation happens through our Sidecar DX12 SwapChain (FrameInterpolationSwapChain),
+            // so Anti-Lag 2 MUST bind to the Sidecar DX12 device (paired with MarkEndOfFrameRendering + SetFrameGenFrameType)
+            // in order to observe Present() and enforce low-latency pacing & MaxFps!
+            if (!antiLag2_.Initialize(s->dev12.Get()))
+            {
+                antiLag2_.InitializeDx11();
+            }
+        }
+        else
+        {
+            antiLag2_.InitializeDx11();
+        }
     }
     else
     {
-        LogInfo("AMD Anti-Lag 2 DX11 disabled via native config.");
+        LogInfo("AMD Anti-Lag 2 disabled via native config.");
     }
 
     s->initialized = true;

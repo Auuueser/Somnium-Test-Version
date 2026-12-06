@@ -386,10 +386,13 @@ static int RunNativeDx11SidecarSmoke()
 
 int main(int argc, char** argv)
 {
+    bool testCap = false;
     for (int i = 1; i < argc; ++i)
     {
         if (std::strcmp(argv[i], "--sidecar") == 0)
             return RunNativeDx11SidecarSmoke();
+        if (std::strcmp(argv[i], "--test-cap") == 0)
+            testCap = true;
     }
     std::printf("[Somnium.NativeSmoke] Starting Lethal Company HDRP-equivalent GPU smoke test (2560x1440 backing, 1706x960 render, R32G8X24_TYPELESS depth)...\n");
 
@@ -851,6 +854,60 @@ int main(int argc, char** argv)
     else
     {
         std::printf("[PASS] All Zero-D3D11On12 Native DX11 + Sidecar DX12 GPU reconstruction, Y-flipped FG, HUD-Less, ResizeBuffers, and Anti-Lag 2 checks passed!\n");
+    }
+
+    if (testCap)
+    {
+        LARGE_INTEGER freq{}, tStart{}, tEnd{};
+        QueryPerformanceFrequency(&freq);
+        // Test 1: Anti-Lag 2 Cap=80 with FG OFF (Main Menu)
+        Somnium_SetFrameGenerationState(0, 0);
+        for (int w = 0; w < 5; ++w) { Somnium_AntiLag2Update(1, 80); swapChain->Present(0, 0); }
+        QueryPerformanceCounter(&tStart);
+        for (int k = 0; k < 30; ++k) { Somnium_AntiLag2Update(1, 80); swapChain->Present(0, 0); }
+        QueryPerformanceCounter(&tEnd);
+        double secOff = static_cast<double>(tEnd.QuadPart - tStart.QuadPart) / static_cast<double>(freq.QuadPart);
+        std::printf("  [Cap80 Test FG=OFF] 30 real presents in %.3fs -> %.1f Render FPS\n", secOff, 30.0 / secOff);
+        // Test 2: Anti-Lag 2 Cap=80 with FG ON
+        Somnium_SetFrameGenerationState(1, 0);
+        SomniumRuntimeStatus st0{}, st1{};
+        Somnium_GetRuntimeStatus(&st0);
+        QueryPerformanceCounter(&tStart);
+        for (int k = 0; k < 30; ++k)
+        {
+            Somnium_AntiLag2Update(1, 80);
+            SomniumFrameSubmission sub{};
+            sub.structSize = sizeof(sub);
+            sub.abiVersion = SOMNIUM_ABI_VERSION;
+            sub.frameId = ++frameSeq;
+            sub.colorInputTexture = colorIn.Get();
+            sub.depthInputTexture = depthIn.Get();
+            sub.motionVectorTexture = mvIn.Get();
+            sub.upscaleOutputTexture = upscaleOut.Get();
+            sub.renderWidth = renderW;
+            sub.renderHeight = renderH;
+            sub.outputWidth = displayW;
+            sub.outputHeight = displayH;
+            sub.motionVectorScaleX = -static_cast<float>(renderW);
+            sub.motionVectorScaleY = -static_cast<float>(renderH);
+            sub.cameraNear = 0.1f;
+            sub.cameraFar = 1000.0f;
+            sub.cameraFovVerticalRadians = 1.15f;
+            sub.frameTimeDeltaMs = 12.5f;
+            sub.preExposure = 1.0f;
+            sub.flags = SOMNIUM_FRAME_DEPTH_INVERTED | SOMNIUM_FRAME_ENABLE_FRAME_GENERATION | SOMNIUM_FRAME_FG_HUDLESS;
+            Somnium_SubmitFrame(&sub);
+            Somnium_SubmitHudLessColor(sub.frameId, hudLessOut.Get(), displayW, displayH);
+            swapChain->Present(0, 0);
+        }
+        QueryPerformanceCounter(&tEnd);
+        Somnium_GetRuntimeStatus(&st1);
+        double secOn = static_cast<double>(tEnd.QuadPart - tStart.QuadPart) / static_cast<double>(freq.QuadPart);
+        uint64_t dReal = st1.realPresentCount - st0.realPresentCount;
+        uint64_t dGen = st1.interpolatedPresentCount - st0.interpolatedPresentCount;
+        std::printf("  [Cap80 Test FG=ON ] 30 frames in %.3fs -> %.1f Render FPS, %.1f Display(FG) FPS (real=%llu gen=%llu)\n",
+            secOn, 30.0 / secOn, static_cast<double>(dReal + dGen) / secOn,
+            static_cast<unsigned long long>(dReal), static_cast<unsigned long long>(dGen));
     }
 
     Somnium_SetFrameGenerationState(0, 0);
