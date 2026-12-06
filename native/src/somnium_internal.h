@@ -127,7 +127,10 @@ private:
     uint32_t versionMinor_ = 0;
     uint32_t versionPatch_ = 0;
 
-    ComPtr<ID3D12CommandAllocator> cmdAllocator_;
+    static constexpr uint32_t kFrameRingSize = 3;
+    ComPtr<ID3D12CommandAllocator> cmdAllocators_[kFrameRingSize];
+    uint64_t slotFenceValues_[kFrameRingSize]{};
+    uint32_t ringSlot_ = 0;
     ComPtr<ID3D12GraphicsCommandList> cmdList_;
     ComPtr<ID3D12Fence> fence_;
     HANDLE fenceEvent_ = nullptr;
@@ -239,7 +242,10 @@ private:
     uint32_t versionMinor_ = 0;
     uint32_t versionPatch_ = 0;
 
-    ComPtr<ID3D12CommandAllocator> cmdAllocator_;
+    static constexpr uint32_t kFgRingSize = 3;
+    ComPtr<ID3D12CommandAllocator> cmdAllocators_[kFgRingSize];
+    uint64_t slotFenceValues_[kFgRingSize]{};
+    uint32_t ringSlot_ = 0;
     ComPtr<ID3D12GraphicsCommandList> cmdList_;
     ComPtr<ID3D12Fence> fence_;
     HANDLE fenceEvent_ = nullptr;
@@ -253,11 +259,13 @@ private:
     bool userEnabled_ = false;
     bool frameRequestedFg_ = false;
     bool frameRequestedHudLess_ = false;
-    bool frameRequestedAsync_ = true;
+    bool frameRequestedAsync_ = false;
     uint32_t userDebugFlags_ = 0;
 
-    // Persistent copy of HUD-less world color texture owned on D3D12 for safe FG access during Present
-    ComPtr<ID3D12Resource> hudLessCopyD3D12_;
+    // 3-slot ring buffer of HUD-less world color textures so Frame N never overwrites Frame N-1 while FG presents!
+    ComPtr<ID3D12Resource> hudLessCopies_[kFgRingSize];
+    uint32_t hudLessWriteSlot_ = 0;
+    uint32_t hudLessLatestSlot_ = 0;
     uint32_t hudLessCopyW_ = 0;
     uint32_t hudLessCopyH_ = 0;
     DXGI_FORMAT hudLessCopyFormat_ = DXGI_FORMAT_UNKNOWN;

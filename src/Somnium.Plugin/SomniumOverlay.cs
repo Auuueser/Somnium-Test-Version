@@ -103,15 +103,18 @@ internal sealed class SomniumOverlay
         string fpsLine = $"Render: {_pipeline.SmoothedRenderFps:0.0} FPS ({_pipeline.SmoothedFrameTimeMs:0.0}ms) | " +
                          $"Display: {_cachedStatus.EffectivePresentedFps:0.0} FPS";
 
+        string diagLine = $"HUD: {_pipeline.ActiveHudTextureSummary} | MV:{(_pipeline.LastMotionVectorsEnabled ? "ON" : "OFF")} | SR Ok:{_cachedStatus.UpscaleDispatchCount} Fail:{_cachedStatus.UpscaleFailureCount}";
+
         string text =
             $"Somnium v{SomniumConstants.PluginVersion}  [{_config.OverlayToggleKey.Value}]\n" +
             $"Backend: {backend}\n" +
             $"{fpsLine}\n" +
             $"{srLine}\n" +
             $"{fgLine}\n" +
-            $"{al2Line}";
+            $"{al2Line}\n" +
+            $"{diagLine}";
 
-        var rect = new Rect(12f, 12f, 520f, 118f);
+        var rect = new Rect(12f, 12f, 560f, 136f);
         GUI.Box(rect, GUIContent.none, _boxStyle);
         GUI.Label(new Rect(rect.x + 10f, rect.y + 6f, rect.width - 20f, rect.height - 12f), text, _textStyle);
     }

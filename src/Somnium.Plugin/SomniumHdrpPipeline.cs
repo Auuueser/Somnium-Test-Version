@@ -50,7 +50,12 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private HDAdditionalCameraData? _boundCameraData;
     private HDAdditionalCameraData.AntialiasingMode _origAaMode;
     private float _origMipBias;
+    private bool _origCustomRenderingSettings;
+    private bool _origMvOverrideMask;
+    private bool _origMvEnabled;
     private bool _cameraSettingsModified;
+    private bool _lastMotionVectorsEnabled;
+    private int _renderJitterStep;
 
     // Per-frame projection jitter backup
     private bool _jitterActiveThisFrame;
@@ -92,6 +97,15 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private bool _disposed;
 
     public bool IsGameplayCameraActive => _boundCamera != null && _boundCamera.isActiveAndEnabled;
+    public bool LastMotionVectorsEnabled => _lastMotionVectorsEnabled;
+    public string ActiveHudTextureSummary
+    {
+        get
+        {
+            Texture? tex = HUDManager.Instance?.playerScreenTexture?.texture;
+            return tex != null ? $"{tex.name} ({tex.width}x{tex.height})" : "none";
+        }
+    }
     public int ActiveRenderWidth => _lastRenderW;
     public int ActiveRenderHeight => _lastRenderH;
     public int ActiveOutputWidth => _lastOutputW;
@@ -272,7 +286,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         ApplyCameraOverrides(camera, renderW, outW);
 
         int phases = _native.GetJitterPhaseCount(renderW, outW);
-        _native.GetJitterOffset(_frameTracker.JitterIndex, phases, out float jx, out float jy);
+        _native.GetJitterOffset(_renderJitterStep++, phases, out float jx, out float jy);
         _currentJitterPixels = new Vector2(jx, jy);
 
         _savedProjection = camera.projectionMatrix;
@@ -312,6 +326,9 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             _boundCameraData = hdData;
             _origAaMode = hdData.antialiasing;
             _origMipBias = hdData.materialMipBias;
+            _origCustomRenderingSettings = hdData.customRenderingSettings;
+            _origMvOverrideMask = hdData.renderingPathCustomFrameSettingsOverrideMask.mask[(uint)FrameSettingsField.MotionVectors];
+            _origMvEnabled = hdData.renderingPathCustomFrameSettings.IsEnabled(FrameSettingsField.MotionVectors);
             _cameraSettingsModified = true;
         }
 
@@ -320,7 +337,11 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         float amdMipBias = Mathf.Log(Mathf.Clamp(ratio, 0.25f, 1.0f), 2f) - 1.0f;
         hdData.materialMipBias = Mathf.Clamp(_origMipBias + amdMipBias, -3.0f, 0.0f);
 
-        // Ensure depth + motion vectors are generated for FSR 3 SR & FG
+        // Force HDRP 14 MotionVectors ON even when Antialiasing is None (required for crisp FSR 3.1 SR & FSR 3 FG!)
+        hdData.customRenderingSettings = true;
+        hdData.renderingPathCustomFrameSettingsOverrideMask.mask[(uint)FrameSettingsField.MotionVectors] = true;
+        hdData.renderingPathCustomFrameSettings.SetEnabled(FrameSettingsField.MotionVectors, true);
+
         camera.depthTextureMode |= DepthTextureMode.Depth | DepthTextureMode.MotionVectors;
     }
 
@@ -332,6 +353,9 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             {
                 _boundCameraData.antialiasing = _origAaMode;
                 _boundCameraData.materialMipBias = _origMipBias;
+                _boundCameraData.customRenderingSettings = _origCustomRenderingSettings;
+                _boundCameraData.renderingPathCustomFrameSettingsOverrideMask.mask[(uint)FrameSettingsField.MotionVectors] = _origMvOverrideMask;
+                _boundCameraData.renderingPathCustomFrameSettings.SetEnabled(FrameSettingsField.MotionVectors, _origMvEnabled);
             }
             catch
             {
@@ -427,6 +451,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         _lastRenderH = renderH;
         _lastOutputW = outW;
         _lastOutputH = outH;
+        _lastMotionVectorsEnabled = ctx.hdCamera.frameSettings.IsEnabled(FrameSettingsField.MotionVectors);
 
         if (!EnsureMatchingStage(ref _colorStage, colorRt, "Somnium_ColorStage") ||
             !EnsureMatchingStage(ref _depthStage, depthRt, "Somnium_DepthStage") ||
@@ -520,7 +545,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             _logger.LogInfo(
                 $"Somnium first frame dispatched: SR={runUpscale} ({renderW}x{renderH} -> {outW}x{outH}), " +
                 $"colorBacking={colorRt.width}x{colorRt.height}, depthBacking={depthRt.width}x{depthRt.height}, " +
-                $"mvBacking={mvRt.width}x{mvRt.height}, FG={runFg}, AutoReactive={useOpaque}.");
+                $"mvBacking={mvRt.width}x{mvRt.height}, mvEnabled={_lastMotionVectorsEnabled}, FG={runFg}, AutoReactive={useOpaque}.");
         }
 
         _lastDispatchedFrameId = frameId;

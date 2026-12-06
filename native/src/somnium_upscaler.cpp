@@ -116,17 +116,21 @@ bool FsrUpscalerEngine::EnsureCommandObjects()
 {
     if (!device_ || !queue_)
         return false;
-    if (cmdAllocator_ && cmdList_ && fence_ && fenceEvent_)
+    if (cmdAllocators_[0] && cmdList_ && fence_ && fenceEvent_)
         return true;
 
-    HRESULT hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAllocator_));
-    if (FAILED(hr))
+    for (uint32_t i = 0; i < kFrameRingSize; ++i)
     {
-        LogError("FsrUpscaler: CreateCommandAllocator failed hr=0x%08X", static_cast<unsigned>(hr));
-        return false;
+        HRESULT hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAllocators_[i]));
+        if (FAILED(hr))
+        {
+            LogError("FsrUpscaler: CreateCommandAllocator[%u] failed hr=0x%08X", i, static_cast<unsigned>(hr));
+            return false;
+        }
+        slotFenceValues_[i] = 0;
     }
 
-    hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocator_.Get(), nullptr, IID_PPV_ARGS(&cmdList_));
+    HRESULT hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocators_[0].Get(), nullptr, IID_PPV_ARGS(&cmdList_));
     if (FAILED(hr))
     {
         LogError("FsrUpscaler: CreateCommandList failed hr=0x%08X", static_cast<unsigned>(hr));
@@ -176,7 +180,11 @@ void FsrUpscalerEngine::Shutdown()
     reactiveW_ = reactiveH_ = 0;
 
     cmdList_.Reset();
-    cmdAllocator_.Reset();
+    for (uint32_t i = 0; i < kFrameRingSize; ++i)
+    {
+        cmdAllocators_[i].Reset();
+        slotFenceValues_[i] = 0;
+    }
     fence_.Reset();
     if (fenceEvent_)
     {
@@ -446,8 +454,17 @@ bool FsrUpscalerEngine::Dispatch(
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
 
-    cmdAllocator_->Reset();
-    cmdList_->Reset(cmdAllocator_.Get(), nullptr);
+    // Wait ONLY if this ring slot from 3 frames ago is still executing on the GPU (no per-frame CPU stall!)
+    const uint32_t slot = ringSlot_;
+    ringSlot_ = (ringSlot_ + 1) % kFrameRingSize;
+    if (slotFenceValues_[slot] > 0 && fence_->GetCompletedValue() < slotFenceValues_[slot])
+    {
+        fence_->SetEventOnCompletion(slotFenceValues_[slot], fenceEvent_);
+        WaitForSingleObject(fenceEvent_, 2000);
+    }
+
+    cmdAllocators_[slot]->Reset();
+    cmdList_->Reset(cmdAllocators_[slot].Get(), nullptr);
 
     // Build FfxApiResource wrappers with typeless-safe formats
     auto makeColorResource = [](ID3D12Resource* r, uint32_t state, uint32_t extraUsage = 0) {
@@ -545,14 +562,11 @@ bool FsrUpscalerEngine::Dispatch(
     ID3D12CommandList* lists[] = { cmdList_.Get() };
     queue_->ExecuteCommandLists(1, lists);
 
-    // Signal fence and return resources with explicit fence synchronization to D3D11On12
+    // Signal GPU fence asynchronously — NO synchronous CPU WaitForSingleObject here!
+    // D3D11On12 ReturnUnderlyingResource synchronizes D3D11 work to this GPU fence directly on the queue.
     const uint64_t signalVal = ++fenceValue_;
     HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
-    if (SUCCEEDED(sigHr) && fence_->GetCompletedValue() < signalVal)
-    {
-        fence_->SetEventOnCompletion(signalVal, fenceEvent_);
-        WaitForSingleObject(fenceEvent_, 2000);
-    }
+    slotFenceValues_[slot] = SUCCEEDED(sigHr) ? signalVal : 0;
 
     ComPtr<ID3D11On12Device2> dev2;
     if (SUCCEEDED(d3d11On12->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2)

@@ -259,10 +259,14 @@ private:
         ID3D12Device* dev = runtime_ ? runtime_->GetD3D12Device() : nullptr;
         if (!dev)
             return;
-        dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc_));
-        if (cmdAlloc_)
+        for (uint32_t i = 0; i < kCopyRingSize; ++i)
         {
-            dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAlloc_.Get(), nullptr, IID_PPV_ARGS(&cmdList_));
+            dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAllocs_[i]));
+            copyFenceVals_[i] = 0;
+        }
+        if (cmdAllocs_[0])
+        {
+            dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocs_[0].Get(), nullptr, IID_PPV_ARGS(&cmdList_));
             if (cmdList_)
                 cmdList_->Close();
         }
@@ -380,7 +384,7 @@ private:
         ID3D11On12Device* dev11On12 = runtime_->GetD3D11On12Device();
         ID3D12CommandQueue* queue = runtime_->GetD3D12Queue();
 
-        if (ctx11 && dev11On12 && queue && unityBackBufferD3D11_ && unityBackBufferD3D12_ && cmdAlloc_ && cmdList_)
+        if (ctx11 && dev11On12 && queue && unityBackBufferD3D11_ && unityBackBufferD3D12_ && cmdAllocs_[0] && cmdList_)
         {
             // Release Unity's wrapped backbuffer -> transitions unityBackBufferD3D12_ to COPY_SOURCE
             if (isWrappedAcquired_)
@@ -391,14 +395,21 @@ private:
             }
             ctx11->Flush();
 
+            const uint32_t slot = copySlot_;
+            copySlot_ = (copySlot_ + 1) % kCopyRingSize;
+            if (copyFenceVals_[slot] > 0 && fence_ && fence_->GetCompletedValue() < copyFenceVals_[slot])
+            {
+                fence_->SetEventOnCompletion(copyFenceVals_[slot], fenceEvent_);
+                WaitForSingleObject(fenceEvent_, 2000);
+            }
+
             // Copy Unity's finished backbuffer (World + HUD) into the active DX12/FG SwapChain backbuffer
             UINT bbIdx = inner_->GetCurrentBackBufferIndex();
             ComPtr<ID3D12Resource> scBackBuffer;
             if (SUCCEEDED(inner_->GetBuffer(bbIdx, IID_PPV_ARGS(&scBackBuffer))) && scBackBuffer)
             {
-                WaitCopyGpu();
-                cmdAlloc_->Reset();
-                cmdList_->Reset(cmdAlloc_.Get(), nullptr);
+                cmdAllocs_[slot]->Reset();
+                cmdList_->Reset(cmdAllocs_[slot].Get(), nullptr);
 
                 D3D12_RESOURCE_BARRIER preBarrier{};
                 preBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -433,10 +444,8 @@ private:
             }
             else
             {
-                // Still transition unityBackBufferD3D12_ back to RENDER_TARGET even if GetBuffer failed
-                WaitCopyGpu();
-                cmdAlloc_->Reset();
-                cmdList_->Reset(cmdAlloc_.Get(), nullptr);
+                cmdAllocs_[slot]->Reset();
+                cmdList_->Reset(cmdAllocs_[slot].Get(), nullptr);
                 D3D12_RESOURCE_BARRIER restoreBarrier{};
                 restoreBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 restoreBarrier.Transition.pResource = unityBackBufferD3D12_.Get();
@@ -448,6 +457,10 @@ private:
                 ID3D12CommandList* lists[] = { cmdList_.Get() };
                 queue->ExecuteCommandLists(1, lists);
             }
+
+            const uint64_t sigVal = ++fenceValue_;
+            if (fence_ && SUCCEEDED(queue->Signal(fence_.Get(), sigVal)))
+                copyFenceVals_[slot] = sigVal;
         }
 
         // Configure FSR 3 Frame Generation for this Present
@@ -493,7 +506,10 @@ private:
     ComPtr<ID3D11Texture2D> unityBackBufferD3D11_;
     bool isWrappedAcquired_ = false;
 
-    ComPtr<ID3D12CommandAllocator> cmdAlloc_;
+    static constexpr uint32_t kCopyRingSize = 3;
+    ComPtr<ID3D12CommandAllocator> cmdAllocs_[kCopyRingSize];
+    uint64_t copyFenceVals_[kCopyRingSize]{};
+    uint32_t copySlot_ = 0;
     ComPtr<ID3D12GraphicsCommandList> cmdList_;
     ComPtr<ID3D12Fence> fence_;
     HANDLE fenceEvent_ = nullptr;
