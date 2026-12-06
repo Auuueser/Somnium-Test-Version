@@ -85,6 +85,9 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private int _lastRenderH;
     private int _lastOutputW;
     private int _lastOutputH;
+    private bool _loggedFirstCameraBind;
+    private bool _loggedFirstUpscaleDispatch;
+    private bool _loggedFirstDisplayTransform;
     private bool _disposed;
 
     public bool IsGameplayCameraActive => _boundCamera != null && _boundCamera.isActiveAndEnabled;
@@ -159,7 +162,15 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             _boundCamera = gameplayCam;
             _frameTracker.ForceReset();
 
-            if (_boundCamera == null)
+            if (_boundCamera != null)
+            {
+                if (!_loggedFirstCameraBind || _settings.VerboseLogging)
+                {
+                    _loggedFirstCameraBind = true;
+                    _logger.LogInfo($"Somnium bound gameplay camera: '{_boundCamera.name}' ({_boundCamera.pixelWidth}x{_boundCamera.pixelHeight}, targetTex={_boundCamera.targetTexture?.width}x{_boundCamera.targetTexture?.height}).");
+                }
+            }
+            else
             {
                 _hudPresenter.Restore();
             }
@@ -336,7 +347,9 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         if (_volumeHost != null)
             return;
 
+        // Create inactive first so OnEnable() registers each CustomPassVolume with its configured injectionPoint!
         _volumeHost = new GameObject("Somnium_HDRP_CustomPassHost");
+        _volumeHost.SetActive(false);
         Object.DontDestroyOnLoad(_volumeHost);
         _volumeHost.hideFlags = HideFlags.HideAndDontSave;
 
@@ -357,6 +370,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         _displayVolume.injectionPoint = CustomPassInjectionPoint.AfterPostProcess;
         _displayVolume.priority = 500f;
         _displayVolume.customPasses.Add(new DisplayTransformAndHudLessPass(this));
+
+        _volumeHost.SetActive(true);
     }
 
     internal void ExecuteOpaqueCapture(CustomPassContext ctx)
@@ -498,6 +513,12 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         IntPtr stagedPtr = _native.StageSubmission(in submission);
         ctx.cmd.IssuePluginEventAndData(_native.RenderEventFunc, NativeBridge.EventDispatchUpscale, stagedPtr);
 
+        if (!_loggedFirstUpscaleDispatch)
+        {
+            _loggedFirstUpscaleDispatch = true;
+            _logger.LogInfo($"Somnium first frame dispatched: SR={runUpscale} ({renderW}x{renderH} -> {outW}x{outH}), FG={runFg}, AutoReactive={useOpaque}.");
+        }
+
         _lastDispatchedFrameId = frameId;
         _lastDispatchedUnityFrame = Time.frameCount;
         _dispatchedUpscaleThisFrame = runUpscale;
@@ -524,6 +545,11 @@ internal sealed class SomniumHdrpPipeline : IDisposable
                 hudLessSource = displayRt;
                 outW = displayRt.width;
                 outH = displayRt.height;
+                if (!_loggedFirstDisplayTransform)
+                {
+                    _loggedFirstDisplayTransform = true;
+                    _logger.LogInfo($"Somnium HDRP UberPost display transform active ({outW}x{outH}, fmt={displayRt.graphicsFormat}).");
+                }
             }
         }
         else

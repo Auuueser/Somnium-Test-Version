@@ -11,46 +11,59 @@ namespace Somnium.Plugin;
 [BepInDependency(SomniumConstants.HdLethalCompanyGuid, BepInDependency.DependencyFlags.SoftDependency)]
 public sealed class SomniumPlugin : BaseUnityPlugin
 {
-    private SomniumConfig? _config;
-    private NativeBridge? _native;
-    private SomniumResolutionController? _resController;
-    private SomniumHdrpPipeline? _pipeline;
-    private SomniumOverlay? _overlay;
-    private SomniumFrameDriver? _driver;
+    // Keep static ownership so HideManagerGameObject=false destroying BepInEx_Manager on first scene load
+    // NEVER disposes Somnium's live pipeline, overlay, or native bridge!
+    private static SomniumConfig? s_config;
+    private static NativeBridge? s_native;
+    private static SomniumResolutionController? s_resController;
+    private static SomniumHdrpPipeline? s_pipeline;
+    private static SomniumOverlay? s_overlay;
+    private static SomniumFrameDriver? s_driver;
+    private static bool s_initialized;
 
     private void Awake()
     {
+        if (s_initialized)
+            return;
+        s_initialized = true;
+
         string pluginDir = Path.GetDirectoryName(Info.Location) ?? Paths.PluginPath;
-        _config = new SomniumConfig(Config);
-        LethalConfigBridge.TryRegister(_config, Logger);
+        s_config = new SomniumConfig(Config);
+        LethalConfigBridge.TryRegister(s_config, Logger);
 
-        _native = new NativeBridge(Logger, pluginDir);
-        _resController = new SomniumResolutionController(Logger);
-        _pipeline = new SomniumHdrpPipeline(Logger, _native, _resController);
-        _pipeline.Install(_config.ToSnapshot());
+        s_native = new NativeBridge(Logger, pluginDir);
+        s_resController = new SomniumResolutionController(Logger);
+        s_pipeline = new SomniumHdrpPipeline(Logger, s_native, s_resController);
+        s_pipeline.Install(s_config.ToSnapshot());
 
-        _overlay = new SomniumOverlay(_native, _pipeline, _config);
+        s_overlay = new SomniumOverlay(s_native, s_pipeline, s_config);
 
-        _config.Changed += () => _pipeline?.UpdateSettings(_config.ToSnapshot());
+        s_config.Changed += () => s_pipeline?.UpdateSettings(s_config.ToSnapshot());
 
         var driverHost = new GameObject("Somnium_EarlyFrameDriver");
         DontDestroyOnLoad(driverHost);
         driverHost.hideFlags = HideFlags.HideAndDontSave;
-        _driver = driverHost.AddComponent<SomniumFrameDriver>();
-        _driver.Bind(_pipeline, _overlay);
+        s_driver = driverHost.AddComponent<SomniumFrameDriver>();
+        s_driver.Bind(s_pipeline, s_overlay);
 
-        Logger.LogInfo($"{SomniumConstants.PluginName} {SomniumConstants.PluginVersion} loaded.");
+        Application.quitting += ShutdownRuntime;
+
+        Logger.LogInfo($"{SomniumConstants.PluginName} {SomniumConstants.PluginVersion} loaded and bound to Application lifecycle.");
     }
 
-    private void OnDestroy()
+    private static void ShutdownRuntime()
     {
-        _pipeline?.Dispose();
-        _native?.Dispose();
-        if (_driver != null)
+        Application.quitting -= ShutdownRuntime;
+        s_pipeline?.Dispose();
+        s_pipeline = null;
+        s_native?.Dispose();
+        s_native = null;
+        if (s_driver != null)
         {
-            Destroy(_driver.gameObject);
-            _driver = null;
+            Destroy(s_driver.gameObject);
+            s_driver = null;
         }
+        s_initialized = false;
     }
 }
 

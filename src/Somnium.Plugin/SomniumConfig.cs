@@ -47,6 +47,7 @@ internal sealed class SomniumConfig
     public SomniumConfig(ConfigFile config)
     {
         UseChinese = Chainloader.PluginInfos.ContainsKey(SomniumConstants.LcChineseProjectGuid)
+            || Chainloader.PluginInfos.ContainsKey(SomniumConstants.LcChineseProjectLegacyGuid)
             || CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase);
 
         string P(string zh, string en) => SomniumLocalization.Pick(UseChinese, zh, en);

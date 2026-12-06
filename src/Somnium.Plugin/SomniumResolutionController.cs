@@ -32,7 +32,8 @@ internal sealed class SomniumResolutionController
         _logger = logger;
         _externalResolutionModPresent =
             Chainloader.PluginInfos.ContainsKey(SomniumConstants.FixCameraResolutionsGuid) ||
-            Chainloader.PluginInfos.ContainsKey(SomniumConstants.HdLethalCompanyGuid);
+            Chainloader.PluginInfos.ContainsKey(SomniumConstants.HdLethalCompanyGuid) ||
+            Chainloader.PluginInfos.ContainsKey(SomniumConstants.HdLethalCompanyLegacyGuid);
 
         if (_externalResolutionModPresent)
         {

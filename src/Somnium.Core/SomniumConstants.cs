@@ -12,7 +12,9 @@ public static class SomniumConstants
 
     // Companion / compatibility plugin GUIDs
     public const string FixCameraResolutionsGuid = "Rumi.FixCameraResolutions";
-    public const string HdLethalCompanyGuid = "HDLethalCompany-Sligili";
+    public const string HdLethalCompanyGuid = "HDLethalCompany";
+    public const string HdLethalCompanyLegacyGuid = "HDLethalCompany-Sligili";
     public const string LethalConfigGuid = "ainavt.lc.lethalconfig";
-    public const string LcChineseProjectGuid = "cn.codex.v81testchn";
+    public const string LcChineseProjectGuid = "Aueser.LCChineseProject";
+    public const string LcChineseProjectLegacyGuid = "cn.codex.v81testchn";
 }
