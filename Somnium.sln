@@ -1,0 +1,30 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio Version 17
+VisualStudioVersion = 17.14.37516.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Somnium.Core", "src\Somnium.Core\Somnium.Core.csproj", "{B4C52E10-7C11-4E53-9A91-21A0E4C10001}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Somnium.Plugin", "src\Somnium.Plugin\Somnium.Plugin.csproj", "{B4C52E10-7C11-4E53-9A91-21A0E4C10002}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Somnium.Core.Tests", "tests\Somnium.Core.Tests\Somnium.Core.Tests.csproj", "{B4C52E10-7C11-4E53-9A91-21A0E4C10003}"
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|Any CPU = Debug|Any CPU
+		Release|Any CPU = Release|Any CPU
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10001}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10001}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10001}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10001}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10002}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10002}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10002}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10002}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10003}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10003}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10003}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B4C52E10-7C11-4E53-9A91-21A0E4C10003}.Release|Any CPU.Build.0 = Release|Any CPU
+	EndGlobalSection
+EndGlobal

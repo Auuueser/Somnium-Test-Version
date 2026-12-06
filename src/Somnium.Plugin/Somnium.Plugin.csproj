@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.1</TargetFramework>
+    <AssemblyName>Somnium</AssemblyName>
+    <RootNamespace>Somnium.Plugin</RootNamespace>
+    <Version>0.1.0</Version>
+    <GenerateAssemblyInfo>true</GenerateAssemblyInfo>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <DebugType>portable</DebugType>
+    <!-- Publicized assemblies expose non-public members at compile time without reflection -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LethalConfigDll Condition="'$(LethalConfigDll)' == ''">$(BepInExPluginsDir)\AinaVT-LethalConfig\LethalConfig\LethalConfig.dll</LethalConfigDll>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Somnium.Core\Somnium.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Game & HDRP assemblies publicized at build time (zero reflection required) -->
+    <Reference Include="Assembly-CSharp" HintPath="$(ManagedDir)\Assembly-CSharp.dll" Publicize="true" Private="false" />
+    <Reference Include="Assembly-CSharp-firstpass" HintPath="$(ManagedDir)\Assembly-CSharp-firstpass.dll" Private="false" />
+    <Reference Include="Unity.RenderPipelines.HighDefinition.Runtime" HintPath="$(ManagedDir)\Unity.RenderPipelines.HighDefinition.Runtime.dll" Publicize="true" Private="false" />
+    <Reference Include="Unity.RenderPipelines.Core.Runtime" HintPath="$(ManagedDir)\Unity.RenderPipelines.Core.Runtime.dll" Publicize="true" Private="false" />
+
+    <!-- Unity engine modules -->
+    <Reference Include="UnityEngine" HintPath="$(ManagedDir)\UnityEngine.dll" Private="false" />
+    <Reference Include="UnityEngine.CoreModule" HintPath="$(ManagedDir)\UnityEngine.CoreModule.dll" Private="false" />
+    <Reference Include="UnityEngine.IMGUIModule" HintPath="$(ManagedDir)\UnityEngine.IMGUIModule.dll" Private="false" />
+    <Reference Include="UnityEngine.TextRenderingModule" HintPath="$(ManagedDir)\UnityEngine.TextRenderingModule.dll" Private="false" />
+    <Reference Include="UnityEngine.UI" HintPath="$(ManagedDir)\UnityEngine.UI.dll" Private="false" />
+    <Reference Include="UnityEngine.UIModule" HintPath="$(ManagedDir)\UnityEngine.UIModule.dll" Private="false" />
+    <Reference Include="Unity.InputSystem" HintPath="$(ManagedDir)\Unity.InputSystem.dll" Private="false" />
+    <Reference Include="Unity.Netcode.Runtime" HintPath="$(ManagedDir)\Unity.Netcode.Runtime.dll" Private="false" />
+
+    <!-- BepInEx -->
+    <Reference Include="BepInEx" HintPath="$(BepInExCoreDir)\BepInEx.dll" Private="false" />
+    <Reference Include="0Harmony" HintPath="$(BepInExCoreDir)\0Harmony.dll" Private="false" />
+
+    <!-- Optional soft dependency for in-game config menu -->
+    <Reference Include="LethalConfig" HintPath="$(LethalConfigDll)" Private="false" Condition="Exists('$(LethalConfigDll)')" />
+  </ItemGroup>
+
+  <PropertyGroup Condition="Exists('$(LethalConfigDll)')">
+    <DefineConstants>$(DefineConstants);HAS_LETHAL_CONFIG</DefineConstants>
+  </PropertyGroup>
+
+  <Target Name="ValidateGameReferences" BeforeTargets="ResolveReferences">
+    <Error Condition="!Exists('$(ManagedDir)\Assembly-CSharp.dll')" Text="Assembly-CSharp.dll not found at $(ManagedDir). Set GameRoot or LC_GAME_DIR." />
+    <Error Condition="!Exists('$(ManagedDir)\Unity.RenderPipelines.HighDefinition.Runtime.dll')" Text="HDRP runtime DLL not found at $(ManagedDir)." />
+    <Error Condition="!Exists('$(BepInExCoreDir)\BepInEx.dll')" Text="BepInEx.dll not found at $(BepInExCoreDir). Set ProfileRoot or SOMNIUM_PROFILE_DIR." />
+  </Target>
+</Project>

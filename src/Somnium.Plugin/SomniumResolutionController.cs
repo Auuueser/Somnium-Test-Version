@@ -1,0 +1,230 @@
+using System;
+using System.Collections.Generic;
+using BepInEx.Bootstrap;
+using BepInEx.Logging;
+using Somnium.Core;
+using UnityEngine;
+using Object = UnityEngine.Object;
+
+namespace Somnium.Plugin;
+
+/// <summary>
+/// Manages gameplay and terminal RenderTexture dimensions directly via publicized game types
+/// (no FixCameraResolution or HDLethalCompany required, while remaining backward-compatible with both).
+/// </summary>
+internal sealed class SomniumResolutionController
+{
+    private readonly ManualLogSource _logger;
+    private readonly bool _externalResolutionModPresent;
+    private readonly Dictionary<int, OriginalTextureRecord> _originals = new();
+
+    private ResolutionPlan _currentPlan;
+    private bool _hasPlan;
+    private bool _ownsTextures;
+    private int _nextRefreshFrame;
+    private int _lastSceneHandle = int.MinValue;
+
+    public ResolutionPlan CurrentPlan => _currentPlan;
+    public bool ExternalResolutionModPresent => _externalResolutionModPresent;
+
+    public SomniumResolutionController(ManualLogSource logger)
+    {
+        _logger = logger;
+        _externalResolutionModPresent =
+            Chainloader.PluginInfos.ContainsKey(SomniumConstants.FixCameraResolutionsGuid) ||
+            Chainloader.PluginInfos.ContainsKey(SomniumConstants.HdLethalCompanyGuid);
+
+        if (_externalResolutionModPresent)
+        {
+            _logger.LogInfo("Detected external resolution mod (FixCameraResolutions / HDLethalCompany). ResolutionControl config determines ownership.");
+        }
+    }
+
+    public ResolutionPlan Refresh(SomniumSettings settings, Camera? gameplayCamera, bool forceImmediate = false)
+    {
+        int dispW = Screen.width > 320 ? Screen.width : Screen.currentResolution.width;
+        int dispH = Screen.height > 180 ? Screen.height : Screen.currentResolution.height;
+
+        ResolutionPlan plan = ResolutionPlanner.ComputePlan(
+            dispW, dispH,
+            settings.OutputMode,
+            settings.CustomOutputWidth,
+            settings.CustomOutputHeight,
+            settings.Enabled && settings.SuperResolutionEnabled,
+            settings.QualityMode,
+            settings.CustomScaleRatio,
+            settings.Enabled ? settings.ResolutionControl : ResolutionControlMode.ObserveOnly,
+            _externalResolutionModPresent);
+
+        if (!plan.ShouldResizeGameplayTexture)
+        {
+            if (_ownsTextures)
+            {
+                Restore();
+            }
+            _currentPlan = plan;
+            _hasPlan = true;
+            return plan;
+        }
+
+        int sceneHandle = gameplayCamera != null ? gameplayCamera.gameObject.scene.handle : int.MinValue;
+        bool sceneChanged = sceneHandle != int.MinValue && sceneHandle != _lastSceneHandle;
+        if (sceneHandle != int.MinValue)
+            _lastSceneHandle = sceneHandle;
+
+        bool planChanged = !_hasPlan || !_currentPlan.Equals(plan);
+        if (!forceImmediate && !planChanged && !sceneChanged && Time.frameCount < _nextRefreshFrame)
+        {
+            return _currentPlan;
+        }
+
+        _nextRefreshFrame = Time.frameCount + 45;
+        bool resizedAny = false;
+
+        // 1. Primary gameplay RenderTexture owned by IngamePlayerSettings
+        IngamePlayerSettings? gameSettings = IngamePlayerSettings.Instance;
+        if (gameSettings != null && gameSettings.playerGameplayScreenTex != null)
+        {
+            resizedAny |= ResizeRenderTexture(gameSettings.playerGameplayScreenTex, plan.RenderWidth, plan.RenderHeight);
+        }
+
+        // 2. Active gameplay camera targetTexture if different
+        if (gameplayCamera != null && gameplayCamera.targetTexture != null)
+        {
+            resizedAny |= ResizeRenderTexture(gameplayCamera.targetTexture, plan.RenderWidth, plan.RenderHeight);
+        }
+
+        // 3. Terminal screen textures (refresh on scene/plan change to avoid per-frame FindObjectsOfType)
+        if (forceImmediate || planChanged || sceneChanged)
+        {
+            PruneDeadRecords();
+            Terminal[] terminals = Object.FindObjectsOfType<Terminal>(includeInactive: true);
+            foreach (Terminal term in terminals)
+            {
+                if (term.playerScreenTex != null)
+                    resizedAny |= ResizeRenderTexture(term.playerScreenTex, plan.RenderWidth, plan.RenderHeight);
+                if (term.playerScreenTexHighRes != null)
+                    resizedAny |= ResizeRenderTexture(term.playerScreenTexHighRes, plan.RenderWidth, plan.RenderHeight);
+            }
+        }
+
+        if (planChanged)
+        {
+            _logger.LogInfo($"Somnium resolution plan updated: {plan}");
+        }
+
+        _currentPlan = plan;
+        _hasPlan = true;
+
+        if (resizedAny)
+        {
+            ResetCameraAspects(gameplayCamera);
+        }
+
+        return plan;
+    }
+
+    public void Restore()
+    {
+        if (!_ownsTextures)
+            return;
+
+        foreach (OriginalTextureRecord rec in _originals.Values)
+        {
+            try
+            {
+                if (rec.Texture != null)
+                {
+                    ResizeTextureStorage(rec.Texture, rec.OriginalWidth, rec.OriginalHeight);
+                }
+            }
+            catch
+            {
+                // Ignore destroyed Unity objects during shutdown
+            }
+        }
+
+        _originals.Clear();
+        _ownsTextures = false;
+        _hasPlan = false;
+        _logger.LogInfo("Somnium restored original gameplay RenderTexture dimensions.");
+    }
+
+    private bool ResizeRenderTexture(RenderTexture rt, int targetW, int targetH)
+    {
+        int id = rt.GetInstanceID();
+        if (!_originals.TryGetValue(id, out OriginalTextureRecord? rec) || !ReferenceEquals(rec.Texture, rt))
+        {
+            _originals[id] = new OriginalTextureRecord(rt, rt.width, rt.height);
+        }
+
+        if (rt.width == targetW && rt.height == targetH)
+            return false;
+
+        ResizeTextureStorage(rt, targetW, targetH);
+        _ownsTextures = true;
+        return true;
+    }
+
+    private static void ResizeTextureStorage(RenderTexture rt, int width, int height)
+    {
+        bool wasActive = RenderTexture.active == rt;
+        if (wasActive)
+            RenderTexture.active = null;
+
+        bool wasCreated = rt.IsCreated();
+        if (wasCreated)
+            rt.Release();
+
+        rt.width = width;
+        rt.height = height;
+
+        if (wasCreated)
+            rt.Create();
+
+        if (wasActive)
+            RenderTexture.active = rt;
+    }
+
+    private static void ResetCameraAspects(Camera? preferred)
+    {
+        preferred?.ResetAspect();
+        Camera? active = StartOfRound.Instance?.activeCamera;
+        if (active != null && active != preferred)
+            active.ResetAspect();
+        Camera? localCam = GameNetworkManager.Instance?.localPlayerController?.gameplayCamera;
+        if (localCam != null && localCam != preferred && localCam != active)
+            localCam.ResetAspect();
+    }
+
+    private void PruneDeadRecords()
+    {
+        List<int>? dead = null;
+        foreach (var kv in _originals)
+        {
+            if (kv.Value.Texture == null)
+            {
+                dead ??= new List<int>();
+                dead.Add(kv.Key);
+            }
+        }
+        if (dead == null)
+            return;
+        foreach (int id in dead)
+            _originals.Remove(id);
+    }
+
+    private sealed class OriginalTextureRecord
+    {
+        public RenderTexture Texture { get; }
+        public int OriginalWidth { get; }
+        public int OriginalHeight { get; }
+
+        public OriginalTextureRecord(RenderTexture texture, int originalWidth, int originalHeight)
+        {
+            Texture = texture;
+            OriginalWidth = originalWidth;
+            OriginalHeight = originalHeight;
+        }
+    }
+}

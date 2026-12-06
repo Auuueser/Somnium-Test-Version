@@ -1,0 +1,12 @@
+LIBRARY d3d11
+EXPORTS
+    D3D11CreateDevice=Proxy_D3D11CreateDevice
+    D3D11CreateDeviceAndSwapChain=Proxy_D3D11CreateDeviceAndSwapChain
+    D3D11On12CreateDevice=Proxy_D3D11On12CreateDevice
+    CreateDirect3D11DeviceFromDXGIDevice=Proxy_CreateDirect3D11DeviceFromDXGIDevice
+    CreateDirect3D11SurfaceFromDXGISurface=Proxy_CreateDirect3D11SurfaceFromDXGISurface
+    D3D11CoreCreateDevice=Proxy_D3D11CoreCreateDevice
+    D3D11CoreCreateLayeredDevice=Proxy_D3D11CoreCreateLayeredDevice
+    D3D11CoreGetLayeredDeviceSize=Proxy_D3D11CoreGetLayeredDeviceSize
+    D3D11CoreRegisterLayers=Proxy_D3D11CoreRegisterLayers
+    D3D11CreateDeviceForD3D12=Proxy_D3D11CreateDeviceForD3D12

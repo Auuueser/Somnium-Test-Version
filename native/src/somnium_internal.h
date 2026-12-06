@@ -1,0 +1,403 @@
+#pragma once
+
+#include "somnium_abi.h"
+
+#include <d3d11.h>
+#include <d3d11on12.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <ffx_api.h>
+#include <ffx_api_types.h>
+#include <dx12/ffx_api_dx12.h>
+#include <ffx_upscale.h>
+#include <ffx_framegeneration.h>
+#include <dx12/ffx_api_framegeneration_dx12.h>
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+namespace somnium {
+
+using Microsoft::WRL::ComPtr;
+
+// Logging & diagnostics
+void InitLogging(const std::wstring& nativeDir);
+void LogInfo(const char* fmt, ...);
+void LogWarn(const char* fmt, ...);
+void LogError(const char* fmt, ...);
+void SetLastMessage(const char* fmt, ...);
+int32_t CopyLastMessage(char* buffer, uint32_t bufferSize);
+std::wstring GetNativeModuleDirectory();
+
+// Dynamic FidelityFX SDK 2.x loader
+struct FfxFunctions
+{
+    HMODULE loaderModule = nullptr;
+    PfnFfxCreateContext createContext = nullptr;
+    PfnFfxDestroyContext destroyContext = nullptr;
+    PfnFfxConfigure configure = nullptr;
+    PfnFfxQuery query = nullptr;
+    PfnFfxDispatch dispatch = nullptr;
+
+    bool IsReady() const
+    {
+        return createContext && destroyContext && configure && query && dispatch;
+    }
+};
+
+bool LoadFidelityFxRuntime(const std::wstring& nativeDir, FfxFunctions& outFuncs);
+void UnloadFidelityFxRuntime(FfxFunctions& funcs);
+
+// AMD Anti-Lag 2 DX12 controller
+class AntiLag2Controller
+{
+public:
+    AntiLag2Controller();
+    ~AntiLag2Controller();
+
+    bool Initialize(ID3D12Device* device);
+    void Shutdown();
+
+    bool IsSupported() const { return supported_.load(std::memory_order_acquire); }
+    bool IsActive() const { return active_.load(std::memory_order_acquire); }
+    uint64_t GetUpdateCount() const { return updateCount_.load(std::memory_order_relaxed); }
+
+    bool Update(bool enabled, uint32_t maxFps);
+    void MarkEndOfFrameRendering();
+    void SetFrameGenFrameType(bool interpolated);
+
+private:
+    struct Impl;
+    Impl* impl_ = nullptr;
+    std::mutex mutex_;
+    std::atomic<bool> supported_{ false };
+    std::atomic<bool> active_{ false };
+    std::atomic<uint64_t> updateCount_{ 0 };
+};
+
+// FSR 3.1.x / 4.x Super Resolution engine
+class FsrUpscalerEngine
+{
+public:
+    FsrUpscalerEngine() = default;
+    ~FsrUpscalerEngine() = default; // Explicit Shutdown() avoids Windows loader-lock deadlock during process exit
+
+    bool Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, const FfxFunctions* ffx);
+    void Shutdown();
+
+    bool IsReady() const { return context_ != nullptr; }
+    bool GetJitterPhaseCount(uint32_t renderW, uint32_t displayW, int32_t& outPhases);
+    bool GetJitterOffset(int32_t index, int32_t phaseCount, float& outX, float& outY);
+
+    bool Dispatch(
+        ID3D11DeviceContext* d3d11Ctx,
+        ID3D11On12Device* d3d11On12,
+        const SomniumFrameSubmission& sub,
+        float& outGpuMs);
+
+    void GetProviderVersion(uint32_t& major, uint32_t& minor, uint32_t& patch) const
+    {
+        major = versionMajor_;
+        minor = versionMinor_;
+        patch = versionPatch_;
+    }
+
+private:
+    bool EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, uint32_t maxOutW, uint32_t maxOutH, uint32_t flags);
+    bool EnsureReactiveMask(uint32_t width, uint32_t height);
+    bool EnsureCommandObjects();
+    void WaitForGpuIdle();
+
+    ID3D12Device* device_ = nullptr;
+    ID3D12CommandQueue* queue_ = nullptr;
+    const FfxFunctions* ffx_ = nullptr;
+    ffxContext context_ = nullptr;
+
+    uint32_t ctxMaxRenderW_ = 0;
+    uint32_t ctxMaxRenderH_ = 0;
+    uint32_t ctxMaxOutW_ = 0;
+    uint32_t ctxMaxOutH_ = 0;
+    uint32_t ctxFlags_ = 0;
+
+    uint32_t versionMajor_ = 0;
+    uint32_t versionMinor_ = 0;
+    uint32_t versionPatch_ = 0;
+
+    ComPtr<ID3D12CommandAllocator> cmdAllocator_;
+    ComPtr<ID3D12GraphicsCommandList> cmdList_;
+    ComPtr<ID3D12Fence> fence_;
+    HANDLE fenceEvent_ = nullptr;
+    uint64_t fenceValue_ = 0;
+
+    ComPtr<ID3D12Resource> reactiveMask_;
+    uint32_t reactiveW_ = 0;
+    uint32_t reactiveH_ = 0;
+
+    std::mutex mutex_;
+};
+
+// FSR 3 Frame Generation engine (works tightly with SomniumSwapChainProxy + AntiLag2)
+class FsrFrameGenEngine
+{
+public:
+    FsrFrameGenEngine() = default;
+    ~FsrFrameGenEngine() = default; // Explicit Shutdown() avoids Windows loader-lock deadlock during process exit
+
+    bool Initialize(
+        ID3D12Device* device,
+        ID3D12CommandQueue* queue,
+        const FfxFunctions* ffx,
+        AntiLag2Controller* antiLag2);
+
+    bool CreateSwapChainForHwnd(
+        IDXGIFactory* factory,
+        HWND hwnd,
+        const DXGI_SWAP_CHAIN_DESC1* desc,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc,
+        ComPtr<IDXGISwapChain4>& outSwapChain);
+
+    bool EnsureFrameGenContext(
+        uint32_t displayW,
+        uint32_t displayH,
+        uint32_t maxRenderW,
+        uint32_t maxRenderH,
+        DXGI_FORMAT backBufferFormat,
+        DXGI_FORMAT hudLessFormat,
+        bool asyncCompute,
+        bool depthInverted,
+        bool depthInfinite,
+        bool mvJittered);
+
+    void OnBeforeResize();
+    void Shutdown();
+
+    bool PrepareFrame(
+        ID3D11DeviceContext* d3d11Ctx,
+        ID3D11On12Device* d3d11On12,
+        const SomniumFrameSubmission& sub);
+
+    void SubmitHudLessColor(
+        ID3D11DeviceContext* d3d11Ctx,
+        ID3D11On12Device* d3d11On12,
+        uint64_t frameId,
+        ID3D11Texture2D* hudLessTex,
+        uint32_t width,
+        uint32_t height);
+
+    void SetUserState(bool enabled, uint32_t debugFlags);
+
+    // Called by SomniumSwapChainProxy right before calling real/FG swapChain->Present()
+    void ConfigureForPresent(
+        IDXGISwapChain4* swapChain,
+        uint32_t displayW,
+        uint32_t displayH,
+        DXGI_FORMAT backBufferFormat);
+
+    bool IsSwapChainWrapped() const { return fgSwapChainContext_ != nullptr; }
+    bool IsContextReady() const { return fgContext_ != nullptr; }
+    bool IsActivelyGenerating() const { return activeGenerating_.load(std::memory_order_acquire); }
+
+    uint64_t GetPrepareCount() const { return prepareCount_.load(std::memory_order_relaxed); }
+    uint64_t GetRealPresentCount() const { return realPresentCount_.load(std::memory_order_relaxed); }
+    uint64_t GetInterpolatedPresentCount() const { return interpolatedPresentCount_.load(std::memory_order_relaxed); }
+    void GetProviderVersion(uint32_t& major, uint32_t& minor, uint32_t& patch) const
+    {
+        major = versionMajor_;
+        minor = versionMinor_;
+        patch = versionPatch_;
+    }
+
+private:
+    static ffxReturnCode_t PresentCallback(ffxCallbackDescFrameGenerationPresent* params, void* userCtx);
+    static ffxReturnCode_t FrameGenDispatchCallback(ffxDispatchDescFrameGeneration* params, void* userCtx);
+
+    bool EnsureCommandObjects();
+    void WaitForGpuIdle();
+    void DestroyFrameGenContext();
+
+    ID3D12Device* device_ = nullptr;
+    ID3D12CommandQueue* queue_ = nullptr;
+    const FfxFunctions* ffx_ = nullptr;
+    AntiLag2Controller* antiLag2_ = nullptr;
+
+    ffxContext fgSwapChainContext_ = nullptr;
+    ffxContext fgContext_ = nullptr;
+
+    uint32_t displayW_ = 0;
+    uint32_t displayH_ = 0;
+    uint32_t maxRenderW_ = 0;
+    uint32_t maxRenderH_ = 0;
+    DXGI_FORMAT backBufferFormat_ = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT hudLessFormat_ = DXGI_FORMAT_UNKNOWN;
+    uint32_t fgCreateFlags_ = 0;
+
+    uint32_t versionMajor_ = 0;
+    uint32_t versionMinor_ = 0;
+    uint32_t versionPatch_ = 0;
+
+    ComPtr<ID3D12CommandAllocator> cmdAllocator_;
+    ComPtr<ID3D12GraphicsCommandList> cmdList_;
+    ComPtr<ID3D12Fence> fence_;
+    HANDLE fenceEvent_ = nullptr;
+    uint64_t fenceValue_ = 0;
+
+    // Monotonic FG frame ID (SDK requires exact +1 increment per frame)
+    uint64_t fgFrameId_ = 0;
+    uint64_t lastPreparedUnityFrameId_ = 0;
+    uint64_t lastHudLessUnityFrameId_ = 0;
+    bool pendingReset_ = true;
+    bool userEnabled_ = false;
+    bool frameRequestedFg_ = false;
+    bool frameRequestedHudLess_ = false;
+    bool frameRequestedAsync_ = true;
+    uint32_t userDebugFlags_ = 0;
+
+    // Persistent copy of HUD-less world color texture owned on D3D12 for safe FG access during Present
+    ComPtr<ID3D12Resource> hudLessCopyD3D12_;
+    uint32_t hudLessCopyW_ = 0;
+    uint32_t hudLessCopyH_ = 0;
+    DXGI_FORMAT hudLessCopyFormat_ = DXGI_FORMAT_UNKNOWN;
+    bool hasValidHudLessCopy_ = false;
+
+    // Stale frame counter: automatically bypass FG if gameplay stops submitting (menus/loading)
+    uint32_t presentsSinceLastPrepare_ = 999;
+
+    std::atomic<bool> activeGenerating_{ false };
+    std::atomic<uint64_t> prepareCount_{ 0 };
+    std::atomic<uint64_t> realPresentCount_{ 0 };
+    std::atomic<uint64_t> interpolatedPresentCount_{ 0 };
+
+    std::mutex mutex_;
+};
+
+// Global Somnium native runtime singleton owning the D3D11On12 bridge + sub-engines
+class SomniumRuntime
+{
+public:
+    static SomniumRuntime& Instance();
+
+    HRESULT HandleD3D11CreateDevice(
+        IDXGIAdapter* pAdapter,
+        D3D_DRIVER_TYPE DriverType,
+        HMODULE Software,
+        UINT Flags,
+        const D3D_FEATURE_LEVEL* pFeatureLevels,
+        UINT FeatureLevels,
+        UINT SDKVersion,
+        ID3D11Device** ppDevice,
+        D3D_FEATURE_LEVEL* pFeatureLevel,
+        ID3D11DeviceContext** ppImmediateContext);
+
+    HRESULT HandleD3D11CreateDeviceAndSwapChain(
+        IDXGIAdapter* pAdapter,
+        D3D_DRIVER_TYPE DriverType,
+        HMODULE Software,
+        UINT Flags,
+        const D3D_FEATURE_LEVEL* pFeatureLevels,
+        UINT FeatureLevels,
+        UINT SDKVersion,
+        const DXGI_SWAP_CHAIN_DESC* pSwapChainDesc,
+        IDXGISwapChain** ppSwapChain,
+        ID3D11Device** ppDevice,
+        D3D_FEATURE_LEVEL* pFeatureLevel,
+        ID3D11DeviceContext** ppImmediateContext);
+
+    HRESULT CreateProxiedSwapChainForHwnd(
+        IDXGIFactory2* realFactory,
+        HWND hwnd,
+        const DXGI_SWAP_CHAIN_DESC1* desc,
+        const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* fullscreenDesc,
+        IDXGIOutput* restrictToOutput,
+        IDXGISwapChain1** outSwapChain);
+
+    HRESULT CreateProxiedSwapChainLegacy(
+        IDXGIFactory* realFactory,
+        DXGI_SWAP_CHAIN_DESC* desc,
+        IDXGISwapChain** outSwapChain);
+
+    int32_t GetRuntimeStatus(SomniumRuntimeStatus* outStatus);
+    int32_t GetJitterPhaseCount(uint32_t renderW, uint32_t displayW, int32_t* outPhases);
+    int32_t GetJitterOffset(int32_t index, int32_t phaseCount, float* outX, float* outY);
+    int32_t SubmitFrame(const SomniumFrameSubmission* submission);
+    int32_t SubmitHudLessColor(uint64_t frameId, void* hudLessD3D11Texture, uint32_t width, uint32_t height);
+    int32_t AntiLag2Update(int32_t enabled, uint32_t maxFps);
+    int32_t SetFrameGenerationState(int32_t enabled, uint32_t debugFlags);
+
+    void NotifySwapChainMetrics(uint32_t w, uint32_t h, DXGI_FORMAT fmt, uint32_t buffers, bool allowTearing);
+    void RecordPresentFps();
+    void Shutdown();
+
+    ID3D12Device* GetD3D12Device() const { return d3d12Device_.Get(); }
+    ID3D12CommandQueue* GetD3D12Queue() const { return d3d12Queue_.Get(); }
+    ID3D11Device* GetRealD3D11Device() const { return realD3D11Device_.Get(); }
+    ID3D11DeviceContext* GetRealD3D11Context() const { return realD3D11Context_.Get(); }
+    ID3D11On12Device* GetD3D11On12Device() const { return d3d11On12Device_.Get(); }
+    FsrFrameGenEngine& FrameGen() { return frameGen_; }
+    AntiLag2Controller& AntiLag2() { return antiLag2_; }
+
+private:
+    SomniumRuntime() = default;
+    void EnsureInitialized();
+
+    std::mutex initMutex_;
+    bool initialized_ = false;
+    bool proxyActive_ = false;
+
+    FfxFunctions ffx_;
+    ComPtr<ID3D12Device> d3d12Device_;
+    ComPtr<ID3D12CommandQueue> d3d12Queue_;
+    ComPtr<ID3D11Device> realD3D11Device_;
+    ComPtr<ID3D11DeviceContext> realD3D11Context_;
+    ComPtr<ID3D11On12Device> d3d11On12Device_;
+
+    AntiLag2Controller antiLag2_;
+    FsrUpscalerEngine upscaler_;
+    FsrFrameGenEngine frameGen_;
+
+    std::atomic<uint32_t> swapChainW_{ 0 };
+    std::atomic<uint32_t> swapChainH_{ 0 };
+    std::atomic<uint32_t> swapChainFormat_{ 0 };
+    std::atomic<uint32_t> backBufferCount_{ 0 };
+    std::atomic<bool> allowTearing_{ false };
+
+    std::atomic<uint64_t> upscaleDispatchCount_{ 0 };
+    std::atomic<uint64_t> upscaleFailureCount_{ 0 };
+    std::atomic<int32_t> lastErrorCode_{ 0 };
+    std::atomic<float> lastUpscaleGpuMs_{ 0.0f };
+    std::atomic<float> effectivePresentedFps_{ 0.0f };
+
+    // FPS tracking
+    std::mutex fpsMutex_;
+    int64_t fpsWindowStartQpc_ = 0;
+    uint64_t fpsWindowPresents_ = 0;
+    int64_t qpcFreq_ = 0;
+};
+
+// Factory/Device COM wrappers & SwapChain proxy creators
+HRESULT CreateSomniumDeviceWrapper(
+    ID3D11Device* realDevice,
+    SomniumRuntime* runtime,
+    ID3D11Device** outWrapped);
+
+HRESULT CreateSomniumSwapChainProxy(
+    SomniumRuntime* runtime,
+    ComPtr<IDXGISwapChain4> innerSwapChain,
+    const DXGI_SWAP_CHAIN_DESC1& desc,
+    bool allowTearing,
+    IDXGISwapChain4** outProxy);
+
+// Helper: unwrap a Unity D3D11 resource to D3D12 via ID3D11On12Device::UnwrapUnderlyingResource
+HRESULT UnwrapD3D11ResourceToD3D12(
+    ID3D11On12Device* d3d11On12,
+    ID3D11Resource* d3d11Res,
+    ComPtr<ID3D12Resource>& outD3D12Res);
+
+// Helper: resolve typeless DXGI formats to typed FfxApiSurfaceFormat
+uint32_t ResolveFfxFormatForColor(DXGI_FORMAT fmt);
+uint32_t ResolveFfxFormatForDepth(DXGI_FORMAT fmt);
+
+} // namespace somnium

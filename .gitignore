@@ -1,0 +1,26 @@
+# Build outputs
+bin/
+obj/
+artifacts/
+build/
+out/
+.cache/
+.vs/
+*.user
+*.suo
+*.log
+
+# Native CMake builds
+native/build/
+native/out/
+
+# Downloaded third-party SDKs (fetched via scripts/Fetch-VendorSdks.ps1)
+vendor/
+
+# Local deployment backups
+backups/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
