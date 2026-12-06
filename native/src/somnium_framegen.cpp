@@ -433,8 +433,18 @@ bool FsrFrameGenEngine::PrepareFrame(
     {
         ID3D12CommandList* lists[] = { cmdList_.Get() };
         queue_->ExecuteCommandLists(1, lists);
-        WaitForGpuIdle();
+    }
 
+    const uint64_t signalVal = ++fenceValue_;
+    HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
+    if (SUCCEEDED(sigHr) && fence_->GetCompletedValue() < signalVal)
+    {
+        fence_->SetEventOnCompletion(signalVal, fenceEvent_);
+        WaitForSingleObject(fenceEvent_, 2000);
+    }
+
+    if (rc == FFX_API_RETURN_OK)
+    {
         lastPreparedUnityFrameId_ = sub.frameId;
         presentsSinceLastPrepare_ = 0;
         prepareCount_.fetch_add(1, std::memory_order_relaxed);
@@ -443,8 +453,18 @@ bool FsrFrameGenEngine::PrepareFrame(
     ComPtr<ID3D11On12Device2> dev2;
     if (SUCCEEDED(d3d11On12->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2)
     {
-        dev2->ReturnUnderlyingResource(static_cast<ID3D11Resource*>(sub.depthInputTexture), 0, nullptr, nullptr);
-        dev2->ReturnUnderlyingResource(static_cast<ID3D11Resource*>(sub.motionVectorTexture), 0, nullptr, nullptr);
+        ID3D12Fence* fences[1] = { fence_.Get() };
+        UINT64 values[1] = { signalVal };
+        if (SUCCEEDED(sigHr))
+        {
+            dev2->ReturnUnderlyingResource(static_cast<ID3D11Resource*>(sub.depthInputTexture), 1, values, fences);
+            dev2->ReturnUnderlyingResource(static_cast<ID3D11Resource*>(sub.motionVectorTexture), 1, values, fences);
+        }
+        else
+        {
+            dev2->ReturnUnderlyingResource(static_cast<ID3D11Resource*>(sub.depthInputTexture), 0, nullptr, nullptr);
+            dev2->ReturnUnderlyingResource(static_cast<ID3D11Resource*>(sub.motionVectorTexture), 0, nullptr, nullptr);
+        }
     }
 
     return rc == FFX_API_RETURN_OK;
@@ -528,12 +548,24 @@ void FsrFrameGenEngine::SubmitHudLessColor(
     cmdList_->Close();
     ID3D12CommandList* lists[] = { cmdList_.Get() };
     queue_->ExecuteCommandLists(1, lists);
-    WaitForGpuIdle();
+
+    const uint64_t signalVal = ++fenceValue_;
+    HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
+    if (SUCCEEDED(sigHr) && fence_->GetCompletedValue() < signalVal)
+    {
+        fence_->SetEventOnCompletion(signalVal, fenceEvent_);
+        WaitForSingleObject(fenceEvent_, 2000);
+    }
 
     ComPtr<ID3D11On12Device2> dev2;
     if (SUCCEEDED(d3d11On12->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2)
     {
-        dev2->ReturnUnderlyingResource(hudLessTex, 0, nullptr, nullptr);
+        ID3D12Fence* fences[1] = { fence_.Get() };
+        UINT64 values[1] = { signalVal };
+        if (SUCCEEDED(sigHr))
+            dev2->ReturnUnderlyingResource(hudLessTex, 1, values, fences);
+        else
+            dev2->ReturnUnderlyingResource(hudLessTex, 0, nullptr, nullptr);
     }
 
     lastHudLessUnityFrameId_ = frameId;
@@ -691,12 +723,14 @@ void FsrFrameGenEngine::ConfigureForPresent(
         dispatchFlags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW;
 
     FfxApiResource hudLessFfx{};
+    const uint32_t resolvedHudLessFmt = ResolveFfxFormatForColor(hudLessCopyFormat_);
+    const uint32_t resolvedBbFmt = ResolveFfxFormatForColor(backBufferFormat);
     const bool hudLessFormatCompatible =
         hasValidHudLessCopy_ &&
         hudLessCopyD3D12_ &&
         hudLessCopyW_ == displayW &&
         hudLessCopyH_ == displayH &&
-        (hudLessCopyFormat_ == backBufferFormat || hudLessCopyFormat_ == hudLessFormat_);
+        (resolvedHudLessFmt == resolvedBbFmt || hudLessCopyFormat_ == hudLessFormat_);
 
     if (enableNow && frameRequestedHudLess_ && hudLessFormatCompatible)
     {

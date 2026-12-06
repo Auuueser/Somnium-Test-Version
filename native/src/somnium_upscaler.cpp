@@ -208,10 +208,57 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
         context_ = nullptr;
     }
 
+    // Always size context up to display resolution with DYNAMIC_RESOLUTION so quality/ESC transitions never tear down the context
+    const uint32_t allocMaxRenderW = std::max(maxRenderW, maxOutW);
+    const uint32_t allocMaxRenderH = std::max(maxRenderH, maxOutH);
+    const uint32_t effectiveFlags = flags | FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+
+    // Enumerate available upscaler providers and pin the latest FSR 3.1.x provider
+    // (avoids running RDNA4-only FSR 4.x ML FP8 shaders on RDNA3 / non-RDNA4 GPUs, which causes black 8x8 tile corruption & TDR!)
+    uint64_t selectedVersionId = 0;
+    const char* selectedVersionName = nullptr;
+    if (ffx_->query)
+    {
+        uint64_t count = 0;
+        ffxQueryDescGetVersions qCount{};
+        qCount.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+        qCount.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+        qCount.device = device_;
+        qCount.outputCount = &count;
+        if (ffx_->query(nullptr, &qCount.header) == FFX_API_RETURN_OK && count > 0 && count <= 32)
+        {
+            uint64_t ids[32]{};
+            const char* names[32]{};
+            ffxQueryDescGetVersions qList = qCount;
+            qList.versionIds = ids;
+            qList.versionNames = names;
+            if (ffx_->query(nullptr, &qList.header) == FFX_API_RETURN_OK)
+            {
+                uint32_t bestMinor = 0, bestPatch = 0;
+                for (uint64_t i = 0; i < count; ++i)
+                {
+                    LogInfo("  Available FSR Upscaler provider[%llu]: '%s' (id=0x%llX)",
+                        static_cast<unsigned long long>(i),
+                        names[i] ? names[i] : "<null>",
+                        static_cast<unsigned long long>(ids[i]));
+                    uint32_t maj = 0, min = 0, pat = 0;
+                    ParseSemVer(names[i], maj, min, pat);
+                    if (maj == 3 && (selectedVersionId == 0 || min > bestMinor || (min == bestMinor && pat >= bestPatch)))
+                    {
+                        bestMinor = min;
+                        bestPatch = pat;
+                        selectedVersionId = ids[i];
+                        selectedVersionName = names[i];
+                    }
+                }
+            }
+        }
+    }
+
     ffxCreateContextDescUpscale upscaleDesc{};
     upscaleDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-    upscaleDesc.flags = flags;
-    upscaleDesc.maxRenderSize = { maxRenderW, maxRenderH };
+    upscaleDesc.flags = effectiveFlags;
+    upscaleDesc.maxRenderSize = { allocMaxRenderW, allocMaxRenderH };
     upscaleDesc.maxUpscaleSize = { maxOutW, maxOutH };
     upscaleDesc.fpMessage = &FfxMessageCallback;
 
@@ -219,18 +266,27 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
     backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
     backendDesc.device = device_;
 
-    ffxCreateContextDescUpscaleVersion verDesc{};
-    verDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
-    verDesc.version = FFX_UPSCALER_VERSION;
+    ffxOverrideVersion overrideDesc{};
+    overrideDesc.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
+    overrideDesc.versionId = selectedVersionId;
 
     upscaleDesc.header.pNext = &backendDesc.header;
-    backendDesc.header.pNext = &verDesc.header;
-    verDesc.header.pNext = nullptr;
+    if (selectedVersionId != 0)
+    {
+        backendDesc.header.pNext = &overrideDesc.header;
+        overrideDesc.header.pNext = nullptr;
+        LogInfo("Pinning FSR Upscaler to FSR 3.x provider '%s' (id=0x%llX).",
+            selectedVersionName ? selectedVersionName : "3.x",
+            static_cast<unsigned long long>(selectedVersionId));
+    }
+    else
+    {
+        backendDesc.header.pNext = nullptr;
+    }
 
     ffxReturnCode_t rc = ffx_->createContext(&context_, &upscaleDesc.header, nullptr);
-    if (rc != FFX_API_RETURN_OK)
+    if (rc != FFX_API_RETURN_OK && selectedVersionId != 0)
     {
-        // Retry without version extension in case an older provider DLL is loaded
         backendDesc.header.pNext = nullptr;
         rc = ffx_->createContext(&context_, &upscaleDesc.header, nullptr);
     }
@@ -238,13 +294,13 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
     if (rc != FFX_API_RETURN_OK || !context_)
     {
         LogError("FsrUpscaler: ffxCreateContext failed rc=%u (%ux%u -> %ux%u, flags=0x%X)",
-            rc, maxRenderW, maxRenderH, maxOutW, maxOutH, flags);
+            rc, allocMaxRenderW, allocMaxRenderH, maxOutW, maxOutH, effectiveFlags);
         context_ = nullptr;
         return false;
     }
 
-    ctxMaxRenderW_ = maxRenderW;
-    ctxMaxRenderH_ = maxRenderH;
+    ctxMaxRenderW_ = allocMaxRenderW;
+    ctxMaxRenderH_ = allocMaxRenderH;
     ctxMaxOutW_ = maxOutW;
     ctxMaxOutH_ = maxOutH;
     ctxFlags_ = flags;
@@ -479,12 +535,24 @@ bool FsrUpscalerEngine::Dispatch(
         return false;
     }
 
+    // Ensure all UAV writes to output are flushed before returning resources to D3D11On12
+    D3D12_RESOURCE_BARRIER uavBarrier{};
+    uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uavBarrier.UAV.pResource = outputRes.Get();
+    cmdList_->ResourceBarrier(1, &uavBarrier);
+
     cmdList_->Close();
     ID3D12CommandList* lists[] = { cmdList_.Get() };
     queue_->ExecuteCommandLists(1, lists);
 
-    // Return unwrapped resources back to D3D11On12 in COMMON state after GPU finishes
-    WaitForGpuIdle();
+    // Signal fence and return resources with explicit fence synchronization to D3D11On12
+    const uint64_t signalVal = ++fenceValue_;
+    HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
+    if (SUCCEEDED(sigHr) && fence_->GetCompletedValue() < signalVal)
+    {
+        fence_->SetEventOnCompletion(signalVal, fenceEvent_);
+        WaitForSingleObject(fenceEvent_, 2000);
+    }
 
     ComPtr<ID3D11On12Device2> dev2;
     if (SUCCEEDED(d3d11On12->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2)
@@ -497,20 +565,18 @@ bool FsrUpscalerEngine::Dispatch(
             useAutoReactive ? static_cast<ID3D11Resource*>(sub.opaqueOnlyTexture) : nullptr
         };
         UINT count = useAutoReactive ? 5u : 4u;
-        D3D12_RESOURCE_STATES states[5] = {
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_COMMON
-        };
-        dev2->ReturnUnderlyingResource(returnRes[0], 0, nullptr, nullptr);
-        for (UINT i = 1; i < count; ++i)
+        ID3D12Fence* fences[1] = { fence_.Get() };
+        UINT64 values[1] = { signalVal };
+        for (UINT i = 0; i < count; ++i)
         {
             if (returnRes[i])
-                dev2->ReturnUnderlyingResource(returnRes[i], 0, nullptr, nullptr);
+            {
+                if (SUCCEEDED(sigHr))
+                    dev2->ReturnUnderlyingResource(returnRes[i], 1, values, fences);
+                else
+                    dev2->ReturnUnderlyingResource(returnRes[i], 0, nullptr, nullptr);
+            }
         }
-        (void)states;
     }
 
     QueryPerformanceCounter(&t1);

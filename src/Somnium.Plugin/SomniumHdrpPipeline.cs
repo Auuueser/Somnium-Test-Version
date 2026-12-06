@@ -68,6 +68,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private RenderTexture? _uberInputStage;
     private RenderTexture? _uberOutputStage;
     private RenderTexture? _hudDisplayRt;
+    private RenderTexture? _hudLessSrgbRt;
 
     // Private cloned HDRP UberPost compute shader
     private ComputeShader? _sourceUberCs;
@@ -516,7 +517,10 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         if (!_loggedFirstUpscaleDispatch)
         {
             _loggedFirstUpscaleDispatch = true;
-            _logger.LogInfo($"Somnium first frame dispatched: SR={runUpscale} ({renderW}x{renderH} -> {outW}x{outH}), FG={runFg}, AutoReactive={useOpaque}.");
+            _logger.LogInfo(
+                $"Somnium first frame dispatched: SR={runUpscale} ({renderW}x{renderH} -> {outW}x{outH}), " +
+                $"colorBacking={colorRt.width}x{colorRt.height}, depthBacking={depthRt.width}x{depthRt.height}, " +
+                $"mvBacking={mvRt.width}x{mvRt.height}, FG={runFg}, AutoReactive={useOpaque}.");
         }
 
         _lastDispatchedFrameId = frameId;
@@ -565,16 +569,19 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         }
 
         // Feed the clean HUD-less display-domain world texture into FSR 3 Frame Generation
+        // Convert linear HDRP display output (B10G11R11) to sRGB-encoded R8G8B8A8 matching the DXGI swapchain backbuffer!
         if (_settings.FrameGenerationEnabled &&
             _settings.FrameGenUiMode == FrameGenUiMode.HudLess &&
-            hudLessSource != null)
+            hudLessSource != null &&
+            EnsureHudLessSrgbTarget(outW, outH))
         {
+            ctx.cmd.Blit(hudLessSource, _hudLessSrgbRt!);
             var fgHudLessPayload = new SomniumFrameSubmission
             {
                 StructSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<SomniumFrameSubmission>(),
                 AbiVersion = SomniumConstants.NativeAbiVersion,
                 FrameId = _lastDispatchedFrameId,
-                HudLessColorTexture = hudLessSource.GetNativeTexturePtr(),
+                HudLessColorTexture = _hudLessSrgbRt!.GetNativeTexturePtr(),
                 OutputWidth = (uint)outW,
                 OutputHeight = (uint)outH
             };
@@ -754,6 +761,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         DestroyRt(ref _uberInputStage);
         DestroyRt(ref _uberOutputStage);
         DestroyRt(ref _hudDisplayRt);
+        DestroyRt(ref _hudLessSrgbRt);
 
         TextureDimension xrDim = TextureXR.dimension;
         int slices = TextureXR.slices;
@@ -785,6 +793,38 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         _hudDisplayRt = new RenderTexture(hudDesc) { name = "Somnium_HudDisplay", hideFlags = HideFlags.HideAndDontSave };
 
         return _uberInputStage.Create() && _uberOutputStage.Create() && _hudDisplayRt.Create();
+    }
+
+    private bool EnsureHudLessSrgbTarget(int width, int height)
+    {
+        if (_hudLessSrgbRt != null && _hudLessSrgbRt.IsCreated() &&
+            _hudLessSrgbRt.width == width && _hudLessSrgbRt.height == height)
+        {
+            return true;
+        }
+
+        DestroyRt(ref _hudLessSrgbRt);
+        var desc = new RenderTextureDescriptor(width, height, GraphicsFormat.R8G8B8A8_SRGB, 0)
+        {
+            dimension = TextureDimension.Tex2D,
+            volumeDepth = 1,
+            msaaSamples = 1,
+            enableRandomWrite = false,
+            useMipMap = false,
+            autoGenerateMips = false
+        };
+        var rt = new RenderTexture(desc)
+        {
+            name = "Somnium_HudLessSrgb",
+            hideFlags = HideFlags.HideAndDontSave
+        };
+        if (!rt.Create())
+        {
+            Object.Destroy(rt);
+            return false;
+        }
+        _hudLessSrgbRt = rt;
+        return true;
     }
 
     private static void DestroyRt(ref RenderTexture? rt)
@@ -819,6 +859,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         DestroyRt(ref _uberInputStage);
         DestroyRt(ref _uberOutputStage);
         DestroyRt(ref _hudDisplayRt);
+        DestroyRt(ref _hudLessSrgbRt);
 
         _privateGlobalCb?.Release();
         _privateGlobalCb = null;
