@@ -623,6 +623,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         globalState._ScreenSize = screenSize;
         globalState._PostProcessScreenSize = screenSize;
         globalState._ScreenParams = new Vector4(fsrHdrOutput.width, fsrHdrOutput.height, 1f + invW, 1f + invH);
+        globalState._RTHandleScale = Vector4.one;
+        globalState._RTHandleScaleHistory = Vector4.one;
         globalState._RTHandlePostProcessScale = Vector4.one;
         globalState._RTHandlePostProcessScaleHistory = Vector4.one;
 

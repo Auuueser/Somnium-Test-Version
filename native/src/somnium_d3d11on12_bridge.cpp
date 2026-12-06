@@ -262,9 +262,44 @@ HRESULT SomniumRuntime::HandleD3D11CreateDevice(
         }
     }
 
-    // 2. Create real ID3D12Device
+    // 2. Create real ID3D12Device (optionally with D3D12 Debug Layer when SOMNIUM_D3D12_DEBUG=1)
+    bool d3d12DebugEnabled = false;
+    wchar_t dbgEnv[8]{};
+    if (GetEnvironmentVariableW(L"SOMNIUM_D3D12_DEBUG", dbgEnv, 8) > 0 && dbgEnv[0] == L'1')
+    {
+        ComPtr<ID3D12Debug> debugCtrl;
+        if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debugCtrl))) && debugCtrl)
+        {
+            debugCtrl->EnableDebugLayer();
+            d3d12DebugEnabled = true;
+            LogInfo("D3D12 Debug Layer ENABLED via SOMNIUM_D3D12_DEBUG=1.");
+        }
+        else
+        {
+            LogWarn("SOMNIUM_D3D12_DEBUG=1 requested, but D3D12GetDebugInterface failed (Graphics Tools not installed?).");
+        }
+    }
+
     ComPtr<ID3D12Device> dev12;
     HRESULT hr = D3D12CreateDevice(chosenAdapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev12));
+    if (SUCCEEDED(hr) && dev12 && d3d12DebugEnabled)
+    {
+        ComPtr<ID3D12InfoQueue1> iq1;
+        if (SUCCEEDED(dev12.As(&iq1)) && iq1)
+        {
+            DWORD cookie = 0;
+            iq1->RegisterMessageCallback(
+                [](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY sev, D3D12_MESSAGE_ID id, LPCSTR desc, void*) {
+                    if (sev <= D3D12_MESSAGE_SEVERITY_WARNING)
+                    {
+                        LogError("[D3D12-DEBUG sev=%d id=%d] %s", static_cast<int>(sev), static_cast<int>(id), desc ? desc : "");
+                    }
+                },
+                D3D12_MESSAGE_CALLBACK_FLAG_NONE,
+                nullptr,
+                &cookie);
+        }
+    }
     if (FAILED(hr) || !dev12)
     {
         LogWarn("D3D12CreateDevice failed (hr=0x%08X). Falling back to native D3D11.", static_cast<unsigned>(hr));

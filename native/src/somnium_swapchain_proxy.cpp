@@ -307,12 +307,19 @@ private:
         resDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         resDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
+        D3D12_CLEAR_VALUE clearVal{};
+        clearVal.Format = format;
+        clearVal.Color[0] = 0.0f;
+        clearVal.Color[1] = 0.0f;
+        clearVal.Color[2] = 0.0f;
+        clearVal.Color[3] = 1.0f;
+
         HRESULT hr = dev12->CreateCommittedResource(
             &heapProps,
             D3D12_HEAP_FLAG_NONE,
             &resDesc,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
-            nullptr,
+            &clearVal,
             IID_PPV_ARGS(&unityBackBufferD3D12_));
         if (FAILED(hr))
         {
@@ -403,14 +410,40 @@ private:
 
                 cmdList_->CopyResource(scBackBuffer.Get(), unityBackBufferD3D12_.Get());
 
-                D3D12_RESOURCE_BARRIER postBarrier{};
-                postBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                postBarrier.Transition.pResource = scBackBuffer.Get();
-                postBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                postBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                postBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                cmdList_->ResourceBarrier(1, &postBarrier);
+                // Transition swapchain backbuffer back to PRESENT, AND transition unityBackBufferD3D12_
+                // from COPY_SOURCE back to RENDER_TARGET so D3D11On12 AcquireWrappedResources(InState=RENDER_TARGET)
+                // receives the exact required state (prevents AMD DCC 8x8 tile corruption & DWM desktop artifacts!).
+                D3D12_RESOURCE_BARRIER postBarriers[2]{};
+                postBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                postBarriers[0].Transition.pResource = scBackBuffer.Get();
+                postBarriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                postBarriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                postBarriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
 
+                postBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                postBarriers[1].Transition.pResource = unityBackBufferD3D12_.Get();
+                postBarriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                postBarriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                postBarriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                cmdList_->ResourceBarrier(2, postBarriers);
+
+                cmdList_->Close();
+                ID3D12CommandList* lists[] = { cmdList_.Get() };
+                queue->ExecuteCommandLists(1, lists);
+            }
+            else
+            {
+                // Still transition unityBackBufferD3D12_ back to RENDER_TARGET even if GetBuffer failed
+                WaitCopyGpu();
+                cmdAlloc_->Reset();
+                cmdList_->Reset(cmdAlloc_.Get(), nullptr);
+                D3D12_RESOURCE_BARRIER restoreBarrier{};
+                restoreBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                restoreBarrier.Transition.pResource = unityBackBufferD3D12_.Get();
+                restoreBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                restoreBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                restoreBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                cmdList_->ResourceBarrier(1, &restoreBarrier);
                 cmdList_->Close();
                 ID3D12CommandList* lists[] = { cmdList_.Get() };
                 queue->ExecuteCommandLists(1, lists);
