@@ -52,7 +52,7 @@ struct FfxFunctions
 bool LoadFidelityFxRuntime(const std::wstring& nativeDir, FfxFunctions& outFuncs);
 void UnloadFidelityFxRuntime(FfxFunctions& funcs);
 
-// AMD Anti-Lag 2 DX12 controller
+// AMD Anti-Lag 2 controller (supports both native DX11 and DX12)
 class AntiLag2Controller
 {
 public:
@@ -60,6 +60,7 @@ public:
     ~AntiLag2Controller();
 
     bool Initialize(ID3D12Device* device);
+    bool InitializeDx11();
     void Shutdown();
 
     bool IsSupported() const { return supported_.load(std::memory_order_acquire); }
@@ -93,11 +94,18 @@ public:
     bool GetJitterPhaseCount(uint32_t renderW, uint32_t displayW, int32_t& outPhases);
     bool GetJitterOffset(int32_t index, int32_t phaseCount, float& outX, float& outY);
 
-    bool Dispatch(
-        ID3D11DeviceContext* d3d11Ctx,
-        ID3D11On12Device* d3d11On12,
+    // Prepare context & auto-reactive mask BEFORE opening a command list or unwrapping resources
+    bool PrepareForDispatch(const SomniumFrameSubmission& sub, bool wantAutoReactive);
+
+    // Record auto-reactive + FSR 3.1.x upscale onto a caller-owned open command list (single-unwrap path)
+    bool RecordDispatch(
+        ID3D12GraphicsCommandList* cmdList,
         const SomniumFrameSubmission& sub,
-        float& outGpuMs);
+        ID3D12Resource* colorRes,
+        ID3D12Resource* depthRes,
+        ID3D12Resource* mvRes,
+        ID3D12Resource* outputRes,
+        ID3D12Resource* opaqueRes);
 
     void GetProviderVersion(uint32_t& major, uint32_t& minor, uint32_t& patch) const
     {
@@ -107,9 +115,9 @@ public:
     }
 
 private:
-    bool EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, uint32_t maxOutW, uint32_t maxOutH, uint32_t flags);
+    bool EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, uint32_t maxOutW, uint32_t maxOutH, uint32_t flags, bool preferFsr4);
     bool EnsureReactiveMask(uint32_t width, uint32_t height);
-    bool EnsureCommandObjects();
+    bool EnsureFence();
     void WaitForGpuIdle();
 
     ID3D12Device* device_ = nullptr;
@@ -122,16 +130,12 @@ private:
     uint32_t ctxMaxOutW_ = 0;
     uint32_t ctxMaxOutH_ = 0;
     uint32_t ctxFlags_ = 0;
+    bool ctxPreferFsr4_ = false;
 
     uint32_t versionMajor_ = 0;
     uint32_t versionMinor_ = 0;
     uint32_t versionPatch_ = 0;
 
-    static constexpr uint32_t kFrameRingSize = 3;
-    ComPtr<ID3D12CommandAllocator> cmdAllocators_[kFrameRingSize];
-    uint64_t slotFenceValues_[kFrameRingSize]{};
-    uint32_t ringSlot_ = 0;
-    ComPtr<ID3D12GraphicsCommandList> cmdList_;
     ComPtr<ID3D12Fence> fence_;
     HANDLE fenceEvent_ = nullptr;
     uint64_t fenceValue_ = 0;
@@ -178,16 +182,34 @@ public:
     void OnBeforeResize();
     void Shutdown();
 
-    bool PrepareFrame(
-        ID3D11DeviceContext* d3d11Ctx,
-        ID3D11On12Device* d3d11On12,
-        const SomniumFrameSubmission& sub);
+    // Update requested flags and ensure FG context BEFORE opening the shared submission command list.
+    // Returns true if RecordPrepareFrame should be invoked for this submission.
+    bool BeginPrepareFrame(const SomniumFrameSubmission& sub, uint64_t& outTargetFgFrameId);
+
+    // Record FSR 3 FG PrepareV2 onto a caller-owned open command list using already-unwrapped resources.
+    bool RecordPrepareFrame(
+        ID3D12GraphicsCommandList* cmdList,
+        const SomniumFrameSubmission& sub,
+        uint64_t targetFgFrameId,
+        ID3D12Resource* depthRes,
+        ID3D12Resource* mvRes);
+
+    // Commit prepare bookkeeping after the shared command list has been executed.
+    void EndPrepareFrame(uint64_t unityFrameId, uint64_t targetFgFrameId, bool succeeded);
 
     void SubmitHudLessColor(
         ID3D11DeviceContext* d3d11Ctx,
         ID3D11On12Device* d3d11On12,
         uint64_t frameId,
         ID3D11Texture2D* hudLessTex,
+        uint32_t width,
+        uint32_t height);
+
+    // Direct DX12 HUD-less submission for Zero-D3D11On12 Native DX11 Sidecar path.
+    // Caller must ensure srcRes is in D3D12_RESOURCE_STATE_COMMON on entry (left in COMMON on exit).
+    bool SubmitHudLessColorFromD3D12(
+        uint64_t frameId,
+        ID3D12Resource* srcRes,
         uint32_t width,
         uint32_t height);
 
@@ -229,20 +251,21 @@ private:
 
     ffxContext fgSwapChainContext_ = nullptr;
     ffxContext fgContext_ = nullptr;
+    IDXGISwapChain4* fgSwapChainRaw_ = nullptr;
 
     uint32_t displayW_ = 0;
     uint32_t displayH_ = 0;
     uint32_t maxRenderW_ = 0;
     uint32_t maxRenderH_ = 0;
     DXGI_FORMAT backBufferFormat_ = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT hudLessFormat_ = DXGI_FORMAT_UNKNOWN;
+    uint32_t hudLessFfxFormat_ = 0;
     uint32_t fgCreateFlags_ = 0;
 
     uint32_t versionMajor_ = 0;
     uint32_t versionMinor_ = 0;
     uint32_t versionPatch_ = 0;
 
-    static constexpr uint32_t kFgRingSize = 3;
+    static constexpr uint32_t kFgRingSize = 4;
     ComPtr<ID3D12CommandAllocator> cmdAllocators_[kFgRingSize];
     uint64_t slotFenceValues_[kFgRingSize]{};
     uint32_t ringSlot_ = 0;
@@ -253,16 +276,20 @@ private:
 
     // Monotonic FG frame ID (SDK requires exact +1 increment per frame)
     uint64_t fgFrameId_ = 0;
+    uint64_t preparedFgFrameId_ = 0;
     uint64_t lastPreparedUnityFrameId_ = 0;
     uint64_t lastHudLessUnityFrameId_ = 0;
-    bool pendingReset_ = true;
+    std::atomic<bool> pendingReset_{ true };
     bool userEnabled_ = false;
     bool frameRequestedFg_ = false;
     bool frameRequestedHudLess_ = false;
     bool frameRequestedAsync_ = false;
+    bool wasEnabledLastPresent_ = false;
+    bool loggedFirstHudLessDesc_ = false;
+    uint32_t activeConfigureLogCount_ = 0;
     uint32_t userDebugFlags_ = 0;
 
-    // 3-slot ring buffer of HUD-less world color textures so Frame N never overwrites Frame N-1 while FG presents!
+    // 4-slot ring buffer of concrete-format HUD-less world color textures so Frame N never overwrites in-flight FG presents
     ComPtr<ID3D12Resource> hudLessCopies_[kFgRingSize];
     uint32_t hudLessWriteSlot_ = 0;
     uint32_t hudLessLatestSlot_ = 0;
@@ -270,9 +297,6 @@ private:
     uint32_t hudLessCopyH_ = 0;
     DXGI_FORMAT hudLessCopyFormat_ = DXGI_FORMAT_UNKNOWN;
     bool hasValidHudLessCopy_ = false;
-
-    // Stale frame counter: automatically bypass FG if gameplay stops submitting (menus/loading)
-    uint32_t presentsSinceLastPrepare_ = 999;
 
     std::atomic<bool> activeGenerating_{ false };
     std::atomic<uint64_t> prepareCount_{ 0 };
@@ -344,16 +368,36 @@ public:
     ID3D11Device* GetRealD3D11Device() const { return realD3D11Device_.Get(); }
     ID3D11DeviceContext* GetRealD3D11Context() const { return realD3D11Context_.Get(); }
     ID3D11On12Device* GetD3D11On12Device() const { return d3d11On12Device_.Get(); }
+    bool IsD3D12DebugEnabled() const { return d3d12DebugEnabled_; }
+    bool IsSyncGpuForced() const { return forceSyncGpu_; }
+    bool IsHudLessEnabled() const { return enableHudLess_; }
+    bool IsSidecarMode() const { return !d3d11On12Device_ && d3d12Device_ != nullptr && realD3D11Device_ != nullptr; }
+    void DrainD3D12InfoQueue(const char* tag);
     FsrFrameGenEngine& FrameGen() { return frameGen_; }
     AntiLag2Controller& AntiLag2() { return antiLag2_; }
 
 private:
     SomniumRuntime() = default;
     void EnsureInitialized();
+    void LoadNativeConfig(const std::wstring& nativeDir);
+    bool EnsureSubmitCommandObjects();
+    void WaitSubmitGpuIdle();
 
     std::mutex initMutex_;
     bool initialized_ = false;
     bool proxyActive_ = false;
+    bool useD3D11On12_ = false;
+    bool d3d12DebugRequested_ = false;
+    bool d3d12DebugEnabled_ = false;
+    bool bypassFgSwapChain_ = false;
+    bool disableSwapChainProxy_ = false;
+    bool disableTearing_ = false;
+    bool enableAntiLag2_ = true;
+    bool enableHudLess_ = true;
+    bool forceSyncGpu_ = false;
+    bool loggedFirstResourceDescs_ = false;
+    ComPtr<ID3D12InfoQueue> infoQueue_;
+    std::atomic<uint32_t> debugWarningLogCount_{ 0 };
 
     FfxFunctions ffx_;
     ComPtr<ID3D12Device> d3d12Device_;
@@ -362,9 +406,29 @@ private:
     ComPtr<ID3D11DeviceContext> realD3D11Context_;
     ComPtr<ID3D11On12Device> d3d11On12Device_;
 
+    // Shared 3-slot command ring for combined single-unwrap FSR Upscaler + FG PrepareV2 submission
+    static constexpr uint32_t kSubmitRingSize = 3;
+    std::mutex submitMutex_;
+    ComPtr<ID3D12CommandAllocator> submitAllocators_[kSubmitRingSize];
+    uint64_t submitFenceVals_[kSubmitRingSize]{};
+    uint32_t submitRingSlot_ = 0;
+    ComPtr<ID3D12GraphicsCommandList> submitCmdList_;
+    ComPtr<ID3D12Fence> submitFence_;
+    HANDLE submitFenceEvent_ = nullptr;
+    uint64_t submitFenceValue_ = 0;
+
     AntiLag2Controller antiLag2_;
     FsrUpscalerEngine upscaler_;
     FsrFrameGenEngine frameGen_;
+
+    // OptiScaler-style Native DX11 + Sidecar DX12 interop (ZERO D3D11On12!)
+    struct Dx11Sidecar;
+    Dx11Sidecar* dx11Sidecar_ = nullptr;
+    bool EnsureDx11SidecarReady(ID3D11Device* dev11, ID3D11DeviceContext* ctx11);
+    int32_t SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* submission);
+    int32_t SubmitHudLessViaDx11Sidecar(uint64_t frameId, void* hudLessD3D11Texture, uint32_t width, uint32_t height);
+    int32_t SubmitHudLessViaDx11SidecarLocked(uint64_t frameId, ID3D11Texture2D* unityHudLess, uint32_t width, uint32_t height);
+    void ShutdownDx11Sidecar();
 
     std::atomic<uint32_t> swapChainW_{ 0 };
     std::atomic<uint32_t> swapChainH_{ 0 };
@@ -381,7 +445,7 @@ private:
     // FPS tracking
     std::mutex fpsMutex_;
     int64_t fpsWindowStartQpc_ = 0;
-    uint64_t fpsWindowPresents_ = 0;
+    uint64_t fpsWindowStartTotalPresents_ = 0;
     int64_t qpcFreq_ = 0;
 };
 
@@ -398,14 +462,17 @@ HRESULT CreateSomniumSwapChainProxy(
     bool allowTearing,
     IDXGISwapChain4** outProxy);
 
-// Helper: unwrap a Unity D3D11 resource to D3D12 via ID3D11On12Device::UnwrapUnderlyingResource
+// Helper: unwrap a Unity D3D11 resource to D3D12 via ID3D11On12Device2::UnwrapUnderlyingResource
 HRESULT UnwrapD3D11ResourceToD3D12(
     ID3D11On12Device* d3d11On12,
     ID3D11Resource* d3d11Res,
     ComPtr<ID3D12Resource>& outD3D12Res);
 
-// Helper: resolve typeless DXGI formats to typed FfxApiSurfaceFormat
+// Helpers: resolve typeless DXGI formats to typed FfxApiSurfaceFormat / concrete DXGI_FORMAT & build FfxApiResource
 uint32_t ResolveFfxFormatForColor(DXGI_FORMAT fmt);
 uint32_t ResolveFfxFormatForDepth(DXGI_FORMAT fmt);
+DXGI_FORMAT ResolveConcreteDxgiFormatForCopy(DXGI_FORMAT fmt);
+FfxApiResource MakeColorFfxResource(ID3D12Resource* r, uint32_t state, uint32_t extraUsage = 0);
+FfxApiResource MakeDepthFfxResource(ID3D12Resource* r, uint32_t state);
 
 } // namespace somnium

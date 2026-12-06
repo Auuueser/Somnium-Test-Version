@@ -132,6 +132,7 @@ bool FsrFrameGenEngine::CreateSwapChainForHwnd(
     }
 
     outSwapChain.Attach(rawSwapChain);
+    fgSwapChainRaw_ = rawSwapChain;
     LogInfo("FSR 3 Frame Generation SwapChain created (%ux%u, fmt=%u, buffers=%u).",
         localDesc.Width, localDesc.Height, static_cast<unsigned>(localDesc.Format), localDesc.BufferCount);
     return true;
@@ -144,7 +145,7 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
     uint32_t maxRenderH,
     DXGI_FORMAT backBufferFormat,
     DXGI_FORMAT hudLessFormat,
-    bool asyncCompute,
+    bool /*asyncCompute*/,
     bool depthInverted,
     bool depthInfinite,
     bool mvJittered)
@@ -153,14 +154,26 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
         return false;
 
     uint32_t flags = 0;
-    if (asyncCompute)
-        flags |= FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
+    // Keep FG workloads on the direct game queue for D3D11On12 determinism (allowAsyncWorkloads=false in ConfigureForPresent)
     if (depthInverted)
         flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
     if (depthInfinite)
         flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE;
     if (mvJittered)
         flags |= FFX_FRAMEGENERATION_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
+    if (SomniumRuntime::Instance().IsD3D12DebugEnabled())
+        flags |= FFX_FRAMEGENERATION_ENABLE_DEBUG_CHECKING;
+
+    // Normalize HUD-less format using resolved FFX surface format so R8G8B8A8_TYPELESS (27) matches
+    // R8G8B8A8_UNORM (28) without tearing down & recreating fgContext_ on Frame 2!
+    const uint32_t resolvedBbFfxFmt = ResolveFfxFormatForColor(backBufferFormat);
+    const uint32_t resolvedHlFfxFmt = (hudLessFormat != DXGI_FORMAT_UNKNOWN)
+        ? ResolveFfxFormatForColor(hudLessFormat)
+        : FFX_API_SURFACE_FORMAT_UNKNOWN;
+    const uint32_t effectiveHlFfxFmt =
+        (resolvedHlFfxFmt != FFX_API_SURFACE_FORMAT_UNKNOWN && resolvedHlFfxFmt != resolvedBbFfxFmt)
+        ? resolvedHlFfxFmt
+        : FFX_API_SURFACE_FORMAT_UNKNOWN;
 
     if (fgContext_ &&
         displayW_ == displayW &&
@@ -168,7 +181,7 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
         maxRenderW_ >= maxRenderW &&
         maxRenderH_ >= maxRenderH &&
         backBufferFormat_ == backBufferFormat &&
-        hudLessFormat_ == hudLessFormat &&
+        hudLessFfxFormat_ == effectiveHlFfxFmt &&
         fgCreateFlags_ == flags)
     {
         return true;
@@ -181,7 +194,7 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
     fgDesc.flags = flags;
     fgDesc.displaySize = { displayW, displayH };
     fgDesc.maxRenderSize = { std::max(maxRenderW, displayW), std::max(maxRenderH, displayH) };
-    fgDesc.backBufferFormat = ResolveFfxFormatForColor(backBufferFormat);
+    fgDesc.backBufferFormat = resolvedBbFfxFmt;
 
     ffxCreateBackendDX12Desc backendDesc{};
     backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
@@ -193,11 +206,11 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
 
     ffxCreateContextDescFrameGenerationHudless hudlessDesc{};
     hudlessDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_HUDLESS;
-    hudlessDesc.hudlessBackBufferFormat = ResolveFfxFormatForColor(hudLessFormat);
+    hudlessDesc.hudlessBackBufferFormat = effectiveHlFfxFmt;
 
     fgDesc.header.pNext = &backendDesc.header;
     backendDesc.header.pNext = &verDesc.header;
-    if (hudLessFormat != DXGI_FORMAT_UNKNOWN && hudLessFormat != backBufferFormat)
+    if (effectiveHlFfxFmt != FFX_API_SURFACE_FORMAT_UNKNOWN)
     {
         verDesc.header.pNext = &hudlessDesc.header;
         hudlessDesc.header.pNext = nullptr;
@@ -228,17 +241,17 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
     maxRenderW_ = fgDesc.maxRenderSize.width;
     maxRenderH_ = fgDesc.maxRenderSize.height;
     backBufferFormat_ = backBufferFormat;
-    hudLessFormat_ = hudLessFormat;
+    hudLessFfxFormat_ = effectiveHlFfxFmt;
     fgCreateFlags_ = flags;
-    pendingReset_ = true;
+    pendingReset_.store(true, std::memory_order_release);
 
     ffxQueryGetProviderVersion verQuery{};
     verQuery.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
     if (ffx_->query(&fgContext_, &verQuery.header) == FFX_API_RETURN_OK && verQuery.versionName)
     {
         ParseFgSemVer(verQuery.versionName, versionMajor_, versionMinor_, versionPatch_);
-        LogInfo("FSR 3 FrameGen context created: provider='%s' (%ux%u, hudlessFmt=%u)",
-            verQuery.versionName, displayW, displayH, static_cast<unsigned>(hudLessFormat));
+        LogInfo("FSR 3 FrameGen context created: provider='%s' (%ux%u, bbFfxFmt=%u, hudlessFfxFmt=%u)",
+            verQuery.versionName, displayW, displayH, resolvedBbFfxFmt, effectiveHlFfxFmt);
     }
     else
     {
@@ -250,6 +263,26 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
 
 void FsrFrameGenEngine::DestroyFrameGenContext()
 {
+    if (fgContext_ && fgSwapChainRaw_ && ffx_ && ffx_->configure)
+    {
+        // Explicitly disable FG and detach callbacks/HUD-less resource from FrameInterpolationSwapChain
+        // BEFORE waiting for presents and destroying fgContext_ (prevents dangling callbacks/resources across ResizeBuffers!).
+        ffxConfigureDescFrameGeneration disableCfg{};
+        disableCfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+        disableCfg.swapChain = fgSwapChainRaw_;
+        disableCfg.presentCallback = nullptr;
+        disableCfg.presentCallbackUserContext = nullptr;
+        disableCfg.frameGenerationCallback = nullptr;
+        disableCfg.frameGenerationCallbackUserContext = nullptr;
+        disableCfg.frameGenerationEnabled = false;
+        disableCfg.allowAsyncWorkloads = false;
+        disableCfg.HUDLessColor = {};
+        disableCfg.flags = 0;
+        disableCfg.onlyPresentGenerated = false;
+        disableCfg.generationRect = { 0, 0, static_cast<int32_t>(displayW_), static_cast<int32_t>(displayH_) };
+        disableCfg.frameID = ++fgFrameId_;
+        ffx_->configure(&fgContext_, &disableCfg.header);
+    }
     WaitForGpuIdle();
     if (fgSwapChainContext_ && ffx_ && ffx_->dispatch)
     {
@@ -273,8 +306,12 @@ void FsrFrameGenEngine::OnBeforeResize()
         hudLessCopies_[i].Reset();
     hudLessCopyW_ = hudLessCopyH_ = 0;
     hudLessCopyFormat_ = DXGI_FORMAT_UNKNOWN;
+    hudLessFfxFormat_ = 0;
+    displayW_ = displayH_ = 0;
     hasValidHudLessCopy_ = false;
-    pendingReset_ = true;
+    preparedFgFrameId_ = 0;
+    wasEnabledLastPresent_ = false;
+    pendingReset_.store(true, std::memory_order_release);
 }
 
 void FsrFrameGenEngine::Shutdown()
@@ -287,6 +324,7 @@ void FsrFrameGenEngine::Shutdown()
         ffx_->destroyContext(&fgSwapChainContext_, nullptr);
         fgSwapChainContext_ = nullptr;
     }
+    fgSwapChainRaw_ = nullptr;
 
     for (uint32_t i = 0; i < kFgRingSize; ++i)
     {
@@ -308,31 +346,35 @@ void FsrFrameGenEngine::SetUserState(bool enabled, uint32_t debugFlags)
     std::lock_guard<std::mutex> lock(mutex_);
     if (enabled != userEnabled_)
     {
-        pendingReset_ = true;
+        pendingReset_.store(true, std::memory_order_release);
     }
     userEnabled_ = enabled;
     userDebugFlags_ = debugFlags;
 }
 
-bool FsrFrameGenEngine::PrepareFrame(
-    ID3D11DeviceContext* d3d11Ctx,
-    ID3D11On12Device* d3d11On12,
-    const SomniumFrameSubmission& sub)
+bool FsrFrameGenEngine::BeginPrepareFrame(const SomniumFrameSubmission& sub, uint64_t& outTargetFgFrameId)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!fgSwapChainContext_ || !ffx_ || !ffx_->IsReady() || !d3d11Ctx || !d3d11On12)
+    outTargetFgFrameId = 0;
+
+    if (!fgSwapChainContext_ || !ffx_ || !ffx_->IsReady())
         return false;
 
     frameRequestedFg_ = (sub.flags & SOMNIUM_FRAME_ENABLE_FRAME_GENERATION) != 0;
     frameRequestedHudLess_ = (sub.flags & SOMNIUM_FRAME_FG_HUDLESS) != 0;
     frameRequestedAsync_ = (sub.flags & SOMNIUM_FRAME_FG_ASYNC_COMPUTE) != 0;
     if (sub.flags & SOMNIUM_FRAME_RESET_HISTORY)
-        pendingReset_ = true;
+        pendingReset_.store(true, std::memory_order_release);
 
     if (!frameRequestedFg_ || !userEnabled_)
-        return true;
+        return false;
 
     if (!sub.depthInputTexture || !sub.motionVectorTexture)
+        return false;
+
+    const uint64_t nextFrameId = fgFrameId_ + 1;
+    // Enforce 1:1 PrepareV2 <-> Present pairing (never dispatch two Prepares for the same FG frameID)
+    if (preparedFgFrameId_ == nextFrameId)
         return false;
 
     uint32_t scW = displayW_ ? displayW_ : sub.outputWidth;
@@ -354,45 +396,35 @@ bool FsrFrameGenEngine::PrepareFrame(
         return false;
     }
 
-    d3d11Ctx->Flush();
+    outTargetFgFrameId = nextFrameId;
+    return true;
+}
 
-    ComPtr<ID3D12Resource> depthRes, mvRes;
-    if (FAILED(UnwrapD3D11ResourceToD3D12(d3d11On12, static_cast<ID3D11Resource*>(sub.depthInputTexture), depthRes)) ||
-        FAILED(UnwrapD3D11ResourceToD3D12(d3d11On12, static_cast<ID3D11Resource*>(sub.motionVectorTexture), mvRes)))
-    {
+bool FsrFrameGenEngine::RecordPrepareFrame(
+    ID3D12GraphicsCommandList* cmdList,
+    const SomniumFrameSubmission& sub,
+    uint64_t targetFgFrameId,
+    ID3D12Resource* depthRes,
+    ID3D12Resource* mvRes)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!cmdList || !fgContext_ || !ffx_ || !ffx_->dispatch || !depthRes || !mvRes || targetFgFrameId == 0)
         return false;
-    }
 
-    // Use next monotonic FG frameID (matches the frameID that will be configured at Present)
-    const uint64_t nextFrameId = fgFrameId_ + 1;
-
-    FfxApiResource depthFfx = ffxApiGetResourceDX12(depthRes.Get(), FFX_API_RESOURCE_STATE_COMMON);
-    depthFfx.description.format = ResolveFfxFormatForDepth(depthRes->GetDesc().Format);
-
-    FfxApiResource mvFfx = ffxApiGetResourceDX12(mvRes.Get(), FFX_API_RESOURCE_STATE_COMMON);
-    mvFfx.description.format = ResolveFfxFormatForColor(mvRes->GetDesc().Format);
-
-    const uint32_t slot = ringSlot_;
-    ringSlot_ = (ringSlot_ + 1) % kFgRingSize;
-    if (slotFenceValues_[slot] > 0 && fence_->GetCompletedValue() < slotFenceValues_[slot])
-    {
-        fence_->SetEventOnCompletion(slotFenceValues_[slot], fenceEvent_);
-        WaitForSingleObject(fenceEvent_, 2000);
-    }
-
-    cmdAllocators_[slot]->Reset();
-    cmdList_->Reset(cmdAllocators_[slot].Get(), nullptr);
+    FfxApiResource depthFfx = MakeDepthFfxResource(depthRes, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    FfxApiResource mvFfx = MakeColorFfxResource(mvRes, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    const bool resetNow = pendingReset_.load(std::memory_order_acquire);
 
     ffxDispatchDescFrameGenerationPrepareV2 prep{};
     prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
-    prep.frameID = nextFrameId;
+    prep.frameID = targetFgFrameId;
     prep.flags = 0;
-    prep.commandList = cmdList_.Get();
+    prep.commandList = cmdList;
     prep.renderSize = { sub.renderWidth, sub.renderHeight };
     prep.jitterOffset = { sub.jitterOffsetX, sub.jitterOffsetY };
     prep.motionVectorScale = { sub.motionVectorScaleX, sub.motionVectorScaleY };
     prep.frameTimeDelta = std::clamp(sub.frameTimeDeltaMs, 0.1f, 1000.0f);
-    prep.reset = pendingReset_;
+    prep.reset = resetNow;
     prep.cameraNear = sub.cameraNear;
     prep.cameraFar = sub.cameraFar;
     prep.cameraFovAngleVertical = sub.cameraFovVerticalRadians;
@@ -410,19 +442,19 @@ bool FsrFrameGenEngine::PrepareFrame(
     ffxReturnCode_t rc = ffx_->dispatch(&fgContext_, &prep.header);
     if (rc == FFX_API_RETURN_ERROR_UNKNOWN_DESCTYPE || rc == FFX_API_RETURN_PROVIDER_NO_SUPPORT_NEW_DESCTYPE)
     {
-        // Fallback to legacy Prepare + PrepareCameraInfo for FSR 3.1.x providers
+        // Fallback to legacy Prepare + PrepareCameraInfo for older FSR 3.1.x providers
         #pragma warning(push)
         #pragma warning(disable: 4996)
         ffxDispatchDescFrameGenerationPrepare prepV1{};
         prepV1.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE;
-        prepV1.frameID = nextFrameId;
+        prepV1.frameID = targetFgFrameId;
         prepV1.flags = 0;
-        prepV1.commandList = cmdList_.Get();
+        prepV1.commandList = cmdList;
         prepV1.renderSize = { sub.renderWidth, sub.renderHeight };
         prepV1.jitterOffset = { sub.jitterOffsetX, sub.jitterOffsetY };
         prepV1.motionVectorScale = { sub.motionVectorScaleX, sub.motionVectorScaleY };
         prepV1.frameTimeDelta = std::clamp(sub.frameTimeDeltaMs, 0.1f, 1000.0f);
-        prepV1.unused_reset = pendingReset_;
+        prepV1.unused_reset = resetNow;
         prepV1.cameraNear = sub.cameraNear;
         prepV1.cameraFar = sub.cameraFar;
         prepV1.cameraFovAngleVertical = sub.cameraFovVerticalRadians;
@@ -442,45 +474,28 @@ bool FsrFrameGenEngine::PrepareFrame(
         prepV1.header.pNext = &camInfo.header;
         rc = ffx_->dispatch(&fgContext_, &prepV1.header);
         #pragma warning(pop)
-        LogInfo("FsrFrameGen::PrepareFrame: fallback PrepareV1+CameraInfo returned rc=%u", rc);
-    }
-    cmdList_->Close();
-
-    if (rc == FFX_API_RETURN_OK)
-    {
-        ID3D12CommandList* lists[] = { cmdList_.Get() };
-        queue_->ExecuteCommandLists(1, lists);
+        LogInfo("FsrFrameGen::RecordPrepareFrame: fallback PrepareV1+CameraInfo returned rc=%u", rc);
     }
 
-    const uint64_t signalVal = ++fenceValue_;
-    HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
-    slotFenceValues_[slot] = SUCCEEDED(sigHr) ? signalVal : 0;
-
-    if (rc == FFX_API_RETURN_OK)
+    if (rc != FFX_API_RETURN_OK)
     {
-        lastPreparedUnityFrameId_ = sub.frameId;
-        presentsSinceLastPrepare_ = 0;
+        LogWarn("FsrFrameGen::RecordPrepareFrame: dispatch returned rc=%u (frameID=%llu)",
+            rc, static_cast<unsigned long long>(targetFgFrameId));
+        return false;
+    }
+
+    return true;
+}
+
+void FsrFrameGenEngine::EndPrepareFrame(uint64_t unityFrameId, uint64_t targetFgFrameId, bool succeeded)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (succeeded && targetFgFrameId > 0)
+    {
+        preparedFgFrameId_ = targetFgFrameId;
+        lastPreparedUnityFrameId_ = unityFrameId;
         prepareCount_.fetch_add(1, std::memory_order_relaxed);
     }
-
-    ComPtr<ID3D11On12Device2> dev2;
-    if (SUCCEEDED(d3d11On12->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2)
-    {
-        ID3D12Fence* fences[1] = { fence_.Get() };
-        UINT64 values[1] = { signalVal };
-        if (SUCCEEDED(sigHr))
-        {
-            dev2->ReturnUnderlyingResource(static_cast<ID3D11Resource*>(sub.depthInputTexture), 1, values, fences);
-            dev2->ReturnUnderlyingResource(static_cast<ID3D11Resource*>(sub.motionVectorTexture), 1, values, fences);
-        }
-        else
-        {
-            dev2->ReturnUnderlyingResource(static_cast<ID3D11Resource*>(sub.depthInputTexture), 0, nullptr, nullptr);
-            dev2->ReturnUnderlyingResource(static_cast<ID3D11Resource*>(sub.motionVectorTexture), 0, nullptr, nullptr);
-        }
-    }
-
-    return rc == FFX_API_RETURN_OK;
 }
 
 void FsrFrameGenEngine::SubmitHudLessColor(
@@ -492,18 +507,67 @@ void FsrFrameGenEngine::SubmitHudLessColor(
     uint32_t height)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!device_ || !queue_ || !d3d11Ctx || !d3d11On12 || !hudLessTex || !EnsureCommandObjects())
+    if (!device_ || !queue_ || !d3d11Ctx || !d3d11On12 || !hudLessTex || width == 0 || height == 0 || !EnsureCommandObjects())
+        return;
+
+    ComPtr<ID3D11On12Device2> dev2;
+    if (FAILED(d3d11On12->QueryInterface(IID_PPV_ARGS(&dev2))) || !dev2)
+        return;
+
+    // Flush BEFORE unwrap (submit Unity's Blit into hudLessTex), unwrap, then Flush AFTER unwrap (submit D3D11On12 -> COMMON barrier)
+    d3d11Ctx->Flush();
+    ComPtr<ID3D12Resource> srcRes;
+    if (FAILED(dev2->UnwrapUnderlyingResource(hudLessTex, queue_, IID_PPV_ARGS(&srcRes))) || !srcRes)
         return;
 
     d3d11Ctx->Flush();
-    ComPtr<ID3D12Resource> srcRes;
-    if (FAILED(UnwrapD3D11ResourceToD3D12(d3d11On12, hudLessTex, srcRes)) || !srcRes)
-        return;
+
+    // Guarantee hudLessTex is ALWAYS returned to D3D11On12 even on early failure
+    bool returned = false;
+    auto returnResource = [&](ID3D12Fence* fence, uint64_t val) {
+        if (returned)
+            return;
+        returned = true;
+        if (fence && val > 0)
+        {
+            ID3D12Fence* fences[1] = { fence };
+            UINT64 values[1] = { val };
+            dev2->ReturnUnderlyingResource(hudLessTex, 1, values, fences);
+        }
+        else
+        {
+            dev2->ReturnUnderlyingResource(hudLessTex, 0, nullptr, nullptr);
+        }
+    };
 
     D3D12_RESOURCE_DESC srcDesc = srcRes->GetDesc();
-    if (!hudLessCopies_[0] || hudLessCopyW_ != width || hudLessCopyH_ != height || hudLessCopyFormat_ != srcDesc.Format)
+    const uint32_t copyW = std::min<uint32_t>(width, static_cast<uint32_t>(srcDesc.Width));
+    const uint32_t copyH = std::min<uint32_t>(height, srcDesc.Height);
+    if (copyW == 0 || copyH == 0)
+    {
+        returnResource(nullptr, 0);
+        return;
+    }
+
+    const DXGI_FORMAT concreteFormat = ResolveConcreteDxgiFormatForCopy(srcDesc.Format);
+    if (!loggedFirstHudLessDesc_)
+    {
+        loggedFirstHudLessDesc_ = true;
+        LogInfo("  Unwrapped hudLess: %llux%u arr=%u mips=%u fmt=%u -> concreteFmt=%u flags=0x%X (req=%ux%u)",
+            static_cast<unsigned long long>(srcDesc.Width), srcDesc.Height,
+            srcDesc.DepthOrArraySize, srcDesc.MipLevels,
+            static_cast<unsigned>(srcDesc.Format), static_cast<unsigned>(concreteFormat),
+            static_cast<unsigned>(srcDesc.Flags), width, height);
+    }
+    if (!hudLessCopies_[0] || hudLessCopyW_ != copyW || hudLessCopyH_ != copyH || hudLessCopyFormat_ != concreteFormat)
     {
         WaitForGpuIdle();
+        if (fgSwapChainContext_ && ffx_ && ffx_->dispatch)
+        {
+            ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 waitDesc{};
+            waitDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
+            ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header);
+        }
         for (uint32_t i = 0; i < kFgRingSize; ++i)
             hudLessCopies_[i].Reset();
 
@@ -511,11 +575,11 @@ void FsrFrameGenEngine::SubmitHudLessColor(
         heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_RESOURCE_DESC dstDesc{};
         dstDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        dstDesc.Width = width;
-        dstDesc.Height = height;
+        dstDesc.Width = copyW;
+        dstDesc.Height = copyH;
         dstDesc.DepthOrArraySize = 1;
         dstDesc.MipLevels = 1;
-        dstDesc.Format = srcDesc.Format;
+        dstDesc.Format = concreteFormat;
         dstDesc.SampleDesc = { 1, 0 };
         dstDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         dstDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
@@ -531,12 +595,13 @@ void FsrFrameGenEngine::SubmitHudLessColor(
                     IID_PPV_ARGS(&hudLessCopies_[i]))))
             {
                 hasValidHudLessCopy_ = false;
+                returnResource(nullptr, 0);
                 return;
             }
         }
-        hudLessCopyW_ = width;
-        hudLessCopyH_ = height;
-        hudLessCopyFormat_ = srcDesc.Format;
+        hudLessCopyW_ = copyW;
+        hudLessCopyH_ = copyH;
+        hudLessCopyFormat_ = concreteFormat;
         hudLessWriteSlot_ = 0;
         hudLessLatestSlot_ = 0;
     }
@@ -570,7 +635,19 @@ void FsrFrameGenEngine::SubmitHudLessColor(
     barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     cmdList_->ResourceBarrier(2, barriers);
 
-    cmdList_->CopyResource(dstHudLess, srcRes.Get());
+    // Copy subresource 0 region so typeless / Tex2DArray / oversized backing sources never violate CopyResource rules
+    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+    dstLoc.pResource = dstHudLess;
+    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dstLoc.SubresourceIndex = 0;
+
+    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+    srcLoc.pResource = srcRes.Get();
+    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    srcLoc.SubresourceIndex = 0;
+
+    D3D12_BOX srcBox{ 0, 0, 0, copyW, copyH, 1 };
+    cmdList_->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
 
     barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
@@ -586,20 +663,158 @@ void FsrFrameGenEngine::SubmitHudLessColor(
     HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
     slotFenceValues_[cmdSlot] = SUCCEEDED(sigHr) ? signalVal : 0;
 
-    ComPtr<ID3D11On12Device2> dev2;
-    if (SUCCEEDED(d3d11On12->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2)
+    if (SomniumRuntime::Instance().IsSyncGpuForced() && SUCCEEDED(sigHr) && fence_->GetCompletedValue() < signalVal)
     {
-        ID3D12Fence* fences[1] = { fence_.Get() };
-        UINT64 values[1] = { signalVal };
-        if (SUCCEEDED(sigHr))
-            dev2->ReturnUnderlyingResource(hudLessTex, 1, values, fences);
-        else
-            dev2->ReturnUnderlyingResource(hudLessTex, 0, nullptr, nullptr);
+        fence_->SetEventOnCompletion(signalVal, fenceEvent_);
+        WaitForSingleObject(fenceEvent_, 2000);
+    }
+
+    returnResource(SUCCEEDED(sigHr) ? fence_.Get() : nullptr, SUCCEEDED(sigHr) ? signalVal : 0);
+
+    hudLessLatestSlot_ = copySlot;
+    lastHudLessUnityFrameId_ = frameId;
+    hasValidHudLessCopy_ = true;
+}
+
+bool FsrFrameGenEngine::SubmitHudLessColorFromD3D12(
+    uint64_t frameId,
+    ID3D12Resource* srcRes,
+    uint32_t width,
+    uint32_t height)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!device_ || !queue_ || !srcRes || width == 0 || height == 0 || !EnsureCommandObjects())
+        return false;
+
+    D3D12_RESOURCE_DESC srcDesc = srcRes->GetDesc();
+    const uint32_t copyW = std::min<uint32_t>(width, static_cast<uint32_t>(srcDesc.Width));
+    const uint32_t copyH = std::min<uint32_t>(height, srcDesc.Height);
+    if (copyW == 0 || copyH == 0)
+        return false;
+
+    const DXGI_FORMAT concreteFormat = ResolveConcreteDxgiFormatForCopy(srcDesc.Format);
+    if (!loggedFirstHudLessDesc_)
+    {
+        loggedFirstHudLessDesc_ = true;
+        LogInfo("  Sidecar hudLess: %llux%u arr=%u mips=%u fmt=%u -> concreteFmt=%u flags=0x%X (req=%ux%u)",
+            static_cast<unsigned long long>(srcDesc.Width), srcDesc.Height,
+            srcDesc.DepthOrArraySize, srcDesc.MipLevels,
+            static_cast<unsigned>(srcDesc.Format), static_cast<unsigned>(concreteFormat),
+            static_cast<unsigned>(srcDesc.Flags), width, height);
+    }
+
+    if (!hudLessCopies_[0] || hudLessCopyW_ != copyW || hudLessCopyH_ != copyH || hudLessCopyFormat_ != concreteFormat)
+    {
+        WaitForGpuIdle();
+        if (fgSwapChainContext_ && ffx_ && ffx_->dispatch)
+        {
+            ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 waitDesc{};
+            waitDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
+            ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header);
+        }
+        for (uint32_t i = 0; i < kFgRingSize; ++i)
+            hudLessCopies_[i].Reset();
+
+        D3D12_HEAP_PROPERTIES heapProps{};
+        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC dstDesc{};
+        dstDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        dstDesc.Width = copyW;
+        dstDesc.Height = copyH;
+        dstDesc.DepthOrArraySize = 1;
+        dstDesc.MipLevels = 1;
+        dstDesc.Format = concreteFormat;
+        dstDesc.SampleDesc = { 1, 0 };
+        dstDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        dstDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        for (uint32_t i = 0; i < kFgRingSize; ++i)
+        {
+            if (FAILED(device_->CreateCommittedResource(
+                    &heapProps,
+                    D3D12_HEAP_FLAG_NONE,
+                    &dstDesc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    nullptr,
+                    IID_PPV_ARGS(&hudLessCopies_[i]))))
+            {
+                hasValidHudLessCopy_ = false;
+                return false;
+            }
+        }
+        hudLessCopyW_ = copyW;
+        hudLessCopyH_ = copyH;
+        hudLessCopyFormat_ = concreteFormat;
+        hudLessWriteSlot_ = 0;
+        hudLessLatestSlot_ = 0;
+    }
+
+    const uint32_t copySlot = hudLessWriteSlot_;
+    hudLessWriteSlot_ = (hudLessWriteSlot_ + 1) % kFgRingSize;
+    ID3D12Resource* dstHudLess = hudLessCopies_[copySlot].Get();
+
+    const uint32_t cmdSlot = ringSlot_;
+    ringSlot_ = (ringSlot_ + 1) % kFgRingSize;
+    if (slotFenceValues_[cmdSlot] > 0 && fence_->GetCompletedValue() < slotFenceValues_[cmdSlot])
+    {
+        fence_->SetEventOnCompletion(slotFenceValues_[cmdSlot], fenceEvent_);
+        WaitForSingleObject(fenceEvent_, 2000);
+    }
+
+    cmdAllocators_[cmdSlot]->Reset();
+    cmdList_->Reset(cmdAllocators_[cmdSlot].Get(), nullptr);
+
+    D3D12_RESOURCE_BARRIER barriers[2]{};
+    barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barriers[0].Transition.pResource = srcRes;
+    barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+    barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barriers[1].Transition.pResource = dstHudLess;
+    barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    barriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    cmdList_->ResourceBarrier(2, barriers);
+
+    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+    dstLoc.pResource = dstHudLess;
+    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dstLoc.SubresourceIndex = 0;
+
+    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+    srcLoc.pResource = srcRes;
+    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    srcLoc.SubresourceIndex = 0;
+
+    D3D12_BOX srcBox{ 0, 0, 0, copyW, copyH, 1 };
+    cmdList_->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, &srcBox);
+
+    barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    cmdList_->ResourceBarrier(2, barriers);
+
+    cmdList_->Close();
+    ID3D12CommandList* lists[] = { cmdList_.Get() };
+    queue_->ExecuteCommandLists(1, lists);
+
+    const uint64_t signalVal = ++fenceValue_;
+    HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
+    slotFenceValues_[cmdSlot] = SUCCEEDED(sigHr) ? signalVal : 0;
+
+    if (SomniumRuntime::Instance().IsSyncGpuForced() && SUCCEEDED(sigHr) && fence_->GetCompletedValue() < signalVal)
+    {
+        fence_->SetEventOnCompletion(signalVal, fenceEvent_);
+        WaitForSingleObject(fenceEvent_, 2000);
     }
 
     hudLessLatestSlot_ = copySlot;
     lastHudLessUnityFrameId_ = frameId;
     hasValidHudLessCopy_ = true;
+    return true;
 }
 
 ffxReturnCode_t FsrFrameGenEngine::PresentCallback(ffxCallbackDescFrameGenerationPresent* params, void* userCtx)
@@ -612,74 +827,6 @@ ffxReturnCode_t FsrFrameGenEngine::PresentCallback(ffxCallbackDescFrameGeneratio
     {
         self->antiLag2_->SetFrameGenFrameType(params->isGeneratedFrame);
     }
-
-    if (params->isGeneratedFrame)
-        self->interpolatedPresentCount_.fetch_add(1, std::memory_order_relaxed);
-    else
-        self->realPresentCount_.fetch_add(1, std::memory_order_relaxed);
-
-    // Copy currentBackBuffer (real or interpolated) into outputSwapChainBuffer
-    auto* cmd = static_cast<ID3D12GraphicsCommandList*>(params->commandList);
-    auto* src = static_cast<ID3D12Resource*>(params->currentBackBuffer.resource);
-    auto* dst = static_cast<ID3D12Resource*>(params->outputSwapChainBuffer.resource);
-    if (cmd && src && dst && src != dst)
-    {
-        auto toD3D12State = [](uint32_t s) -> D3D12_RESOURCE_STATES {
-            switch (s)
-            {
-            case FFX_API_RESOURCE_STATE_UNORDERED_ACCESS: return D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            case FFX_API_RESOURCE_STATE_COMPUTE_READ:     return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            case FFX_API_RESOURCE_STATE_PIXEL_READ:       return D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            case FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ: return D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            case FFX_API_RESOURCE_STATE_COPY_SRC:         return D3D12_RESOURCE_STATE_COPY_SOURCE;
-            case FFX_API_RESOURCE_STATE_COPY_DEST:        return D3D12_RESOURCE_STATE_COPY_DEST;
-            case FFX_API_RESOURCE_STATE_GENERIC_READ:     return D3D12_RESOURCE_STATE_GENERIC_READ;
-            case FFX_API_RESOURCE_STATE_RENDER_TARGET:    return D3D12_RESOURCE_STATE_RENDER_TARGET;
-            case FFX_API_RESOURCE_STATE_PRESENT:          return D3D12_RESOURCE_STATE_PRESENT;
-            default:                                      return D3D12_RESOURCE_STATE_COMMON;
-            }
-        };
-
-        const D3D12_RESOURCE_STATES srcState = toD3D12State(params->currentBackBuffer.state);
-        const D3D12_RESOURCE_STATES dstState = toD3D12State(params->outputSwapChainBuffer.state);
-
-        D3D12_RESOURCE_BARRIER pre[2]{};
-        UINT preCount = 0;
-        if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE)
-        {
-            pre[preCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            pre[preCount].Transition = { src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, srcState, D3D12_RESOURCE_STATE_COPY_SOURCE };
-            ++preCount;
-        }
-        if (dstState != D3D12_RESOURCE_STATE_COPY_DEST)
-        {
-            pre[preCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            pre[preCount].Transition = { dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, dstState, D3D12_RESOURCE_STATE_COPY_DEST };
-            ++preCount;
-        }
-        if (preCount > 0)
-            cmd->ResourceBarrier(preCount, pre);
-
-        cmd->CopyResource(dst, src);
-
-        D3D12_RESOURCE_BARRIER post[2]{};
-        UINT postCount = 0;
-        if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE)
-        {
-            post[postCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            post[postCount].Transition = { src, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, srcState };
-            ++postCount;
-        }
-        if (dstState != D3D12_RESOURCE_STATE_COPY_DEST)
-        {
-            post[postCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            post[postCount].Transition = { dst, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, dstState };
-            ++postCount;
-        }
-        if (postCount > 0)
-            cmd->ResourceBarrier(postCount, post);
-    }
-
     return FFX_API_RETURN_OK;
 }
 
@@ -689,15 +836,20 @@ ffxReturnCode_t FsrFrameGenEngine::FrameGenDispatchCallback(ffxDispatchDescFrame
     if (!self || !params || !self->ffx_ || !self->ffx_->dispatch || !self->fgContext_)
         return FFX_API_RETURN_ERROR;
 
-    params->reset = self->pendingReset_;
+    params->reset = self->pendingReset_.exchange(false, std::memory_order_acq_rel);
     params->backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
     params->minMaxLuminance[0] = 0.0f;
     params->minMaxLuminance[1] = 1000.0f;
 
     ffxReturnCode_t rc = self->ffx_->dispatch(&self->fgContext_, &params->header);
-    if (rc != FFX_API_RETURN_OK)
+    if (rc == FFX_API_RETURN_OK)
+    {
+        self->interpolatedPresentCount_.fetch_add(params->numGeneratedFrames, std::memory_order_relaxed);
+    }
+    else
+    {
         LogWarn("FsrFrameGen::FrameGenDispatchCallback: dispatch returned rc=%u", rc);
-    self->pendingReset_ = false;
+    }
     return rc;
 }
 
@@ -716,6 +868,7 @@ void FsrFrameGenEngine::ConfigureForPresent(
     }
 
     // Track swapchain geometry for context creation
+    fgSwapChainRaw_ = swapChain;
     if (displayW_ == 0 || displayH_ == 0 || backBufferFormat_ == DXGI_FORMAT_UNKNOWN)
     {
         displayW_ = displayW;
@@ -726,14 +879,21 @@ void FsrFrameGenEngine::ConfigureForPresent(
     // Advance monotonic FG frame ID by exactly 1
     ++fgFrameId_;
 
-    // Enable FG only when user requested it AND gameplay actively prepared Depth+MV within the last 2 presents
+    // Enable FG ONLY when PrepareV2 actually succeeded for THIS exact fgFrameId_!
+    // Never feed a missing/stale frameID into FG interpolation (prevents corrupted optical flow / black blocks).
+    const bool preparedForThisFrame = (preparedFgFrameId_ == fgFrameId_);
     const bool enableNow =
         userEnabled_ &&
         frameRequestedFg_ &&
         fgContext_ != nullptr &&
-        presentsSinceLastPrepare_ <= 2;
+        preparedForThisFrame;
 
-    ++presentsSinceLastPrepare_;
+    const bool prevEnabled = wasEnabledLastPresent_;
+    if (!enableNow && prevEnabled)
+    {
+        pendingReset_.store(true, std::memory_order_release);
+    }
+    wasEnabledLastPresent_ = enableNow;
 
     if (!fgContext_)
     {
@@ -761,12 +921,11 @@ void FsrFrameGenEngine::ConfigureForPresent(
         latestHudLess != nullptr &&
         hudLessCopyW_ == displayW &&
         hudLessCopyH_ == displayH &&
-        (resolvedHudLessFmt == resolvedBbFmt || hudLessCopyFormat_ == hudLessFormat_);
+        (resolvedHudLessFmt == resolvedBbFmt || (hudLessFfxFormat_ != 0 && resolvedHudLessFmt == hudLessFfxFormat_));
 
-    if (enableNow && frameRequestedHudLess_ && hudLessFormatCompatible)
+    if (enableNow && frameRequestedHudLess_ && SomniumRuntime::Instance().IsHudLessEnabled() && hudLessFormatCompatible)
     {
-        hudLessFfx = ffxApiGetResourceDX12(latestHudLess, FFX_API_RESOURCE_STATE_COMMON);
-        hudLessFfx.description.format = resolvedHudLessFmt;
+        hudLessFfx = MakeColorFfxResource(latestHudLess, FFX_API_RESOURCE_STATE_COMMON);
     }
 
     ffxConfigureDescFrameGeneration cfg{};
@@ -785,17 +944,17 @@ void FsrFrameGenEngine::ConfigureForPresent(
     cfg.frameID = fgFrameId_;
 
     ffxReturnCode_t rc = ffx_->configure(&fgContext_, &cfg.header);
-    if (fgFrameId_ <= 3)
+    if ((enableNow && activeConfigureLogCount_ < 5) || (enableNow != prevEnabled) || rc != FFX_API_RETURN_OK)
+    {
+        if (enableNow && activeConfigureLogCount_ < 5)
+            ++activeConfigureLogCount_;
         LogInfo("FsrFrameGen::ConfigureForPresent: frameId=%llu enable=%d hudLess=%d rc=%u",
             static_cast<unsigned long long>(fgFrameId_), enableNow ? 1 : 0, hudLessFfx.resource ? 1 : 0, rc);
+    }
     const bool activeNow = enableNow && rc == FFX_API_RETURN_OK;
     activeGenerating_.store(activeNow, std::memory_order_release);
 
     realPresentCount_.fetch_add(1, std::memory_order_relaxed);
-    if (activeNow)
-    {
-        interpolatedPresentCount_.fetch_add(1, std::memory_order_relaxed);
-    }
 }
 
 } // namespace somnium

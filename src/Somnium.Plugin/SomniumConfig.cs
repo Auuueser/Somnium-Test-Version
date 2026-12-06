@@ -18,13 +18,15 @@ internal sealed class SomniumConfig
     public ConfigEntry<int> CustomOutputWidth { get; }
     public ConfigEntry<int> CustomOutputHeight { get; }
 
-    // Super Resolution (FSR 3.1.x)
+    // Super Resolution (FSR 3.1.6 / experimental FSR 4.1.2 ML)
     public ConfigEntry<bool> SuperResolutionEnabled { get; }
+    public ConfigEntry<FsrProviderMode> FsrProvider { get; }
     public ConfigEntry<UpscaleQualityMode> QualityMode { get; }
     public ConfigEntry<float> CustomScaleRatio { get; }
     public ConfigEntry<bool> SharpnessEnabled { get; }
     public ConfigEntry<float> Sharpness { get; }
     public ConfigEntry<bool> AutoReactiveMask { get; }
+    public ConfigEntry<bool> WorldTextFiltering { get; }
 
     // Frame Generation (FSR 3)
     public ConfigEntry<bool> FrameGenerationEnabled { get; }
@@ -78,8 +80,11 @@ internal sealed class SomniumConfig
 
         // Super Resolution
         SuperResolutionEnabled = config.Bind("SuperResolution", "Enabled", true,
-            P("启用 AMD FidelityFX FSR 3.1.x 超分辨率。",
-              "Enable AMD FidelityFX FSR 3.1.x Super Resolution."));
+            P("启用 AMD FidelityFX FSR 超分辨率（默认 FSR 3.1.6，可切换实验性 FSR 4.1.2 ML）。",
+              "Enable AMD FidelityFX FSR Super Resolution (FSR 3.1.6 default, optional experimental FSR 4.1.2 ML)."));
+
+        FsrProvider = config.Bind("SuperResolution", "FsrProvider", FsrProviderMode.Fsr3,
+            SomniumLocalization.FsrProviderDescription(UseChinese));
 
         QualityMode = config.Bind("SuperResolution", "QualityMode", UpscaleQualityMode.Quality,
             P("超分辨率画质档位：Off(关闭)、NativeAA(1.0x原生抗锯齿)、Quality(1.5x质量)、Balanced(1.7x平衡)、Performance(2.0x性能)、UltraPerformance(3.0x超级性能)、Custom(自定义倍率)。",
@@ -95,15 +100,18 @@ internal sealed class SomniumConfig
             P("启用 FSR RCAS 锐化。",
               "Enable FSR RCAS sharpening pass."));
 
-        Sharpness = config.Bind("SuperResolution", "Sharpness", 0.5f,
+        Sharpness = config.Bind("SuperResolution", "Sharpness", 0.15f,
             new ConfigDescription(
-                P("RCAS 锐化强度（0.0 ~ 1.0）。",
-                  "RCAS sharpening strength (0.0 to 1.0)."),
+                P("RCAS 锐化强度（0.0 ~ 1.0，默认 0.15 以避免细边过锐与闪烁）。",
+                  "RCAS sharpening strength (0.0 to 1.0; default 0.15 avoids over-sharpened shimmer)."),
                 new AcceptableValueRange<float>(0.0f, 1.0f)));
 
-        AutoReactiveMask = config.Bind("SuperResolution", "AutoReactiveMask", true,
-            P("开启自动响应遮罩（基于不透明画面与透明/雾/粒子差分，显著减少雾气与粒子鬼影）。",
-              "Generate FSR auto-reactive mask from opaque vs translucent pass to reduce fog/particle ghosting."));
+        AutoReactiveMask = config.Bind("SuperResolution", "AutoReactiveMask", false,
+            P("开启自动响应遮罩（基于不透明画面与透明/雾/粒子差分；默认关闭以保持远景文字与薄雾稳定，需要减少粒子鬼影时可实时开启）。",
+              "Generate FSR auto-reactive mask from opaque vs translucent pass (default OFF for cleaner distant text/fog; toggle ON live if particle ghosting appears)."));
+
+        WorldTextFiltering = config.Bind("SuperResolution", "WorldTextFiltering", true,
+            SomniumLocalization.WorldTextFilteringDescription(UseChinese));
 
         // Frame Generation
         FrameGenerationEnabled = config.Bind("FrameGeneration", "Enabled", true,
@@ -162,11 +170,13 @@ internal sealed class SomniumConfig
         CustomOutputWidth = CustomOutputWidth.Value,
         CustomOutputHeight = CustomOutputHeight.Value,
         SuperResolutionEnabled = SuperResolutionEnabled.Value,
+        FsrProvider = FsrProvider.Value,
         QualityMode = QualityMode.Value,
         CustomScaleRatio = CustomScaleRatio.Value,
         SharpnessEnabled = SharpnessEnabled.Value,
         Sharpness = Sharpness.Value,
         AutoReactiveMaskEnabled = AutoReactiveMask.Value,
+        WorldTextFilteringEnabled = WorldTextFiltering.Value,
         FrameGenerationEnabled = FrameGenerationEnabled.Value,
         FrameGenUiMode = FrameGenUiMode.Value,
         FrameGenAsyncCompute = FrameGenAsyncCompute.Value,

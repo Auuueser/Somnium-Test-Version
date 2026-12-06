@@ -46,9 +46,27 @@ internal sealed class SomniumOverlay
         EnsureStyles();
         var flags = (SomniumStatusFlags)_cachedStatus.StatusFlags;
 
-        string backend = flags.HasFlag(SomniumStatusFlags.D3D11On12Ready)
-            ? $"D3D11On12 -> DX12 ({_cachedStatus.SwapChainWidth}x{_cachedStatus.SwapChainHeight})"
-            : "Native D3D11 (Proxy Inactive)";
+        string swapDims = _cachedStatus.SwapChainWidth > 0 && _cachedStatus.SwapChainHeight > 0
+            ? $" ({_cachedStatus.SwapChainWidth}x{_cachedStatus.SwapChainHeight})"
+            : string.Empty;
+
+        string backend;
+        if (flags.HasFlag(SomniumStatusFlags.D3D11On12Ready))
+        {
+            backend = $"D3D11On12 -> DX12{swapDims}";
+        }
+        else if (flags.HasFlag(SomniumStatusFlags.D3D12SwapChainReady) || flags.HasFlag(SomniumStatusFlags.FsrFrameGenReady))
+        {
+            backend = $"Native D3D11 + Sidecar DX12 FG{swapDims}";
+        }
+        else if (flags.HasFlag(SomniumStatusFlags.FsrUpscalerReady))
+        {
+            backend = "Native D3D11 + Sidecar DX12 SR";
+        }
+        else
+        {
+            backend = "Native D3D11 (Sidecar Standby)";
+        }
 
         string srLine;
         if (!_config.Enabled.Value || !_config.SuperResolutionEnabled.Value || _config.QualityMode.Value == UpscaleQualityMode.Off)
@@ -57,13 +75,22 @@ internal sealed class SomniumOverlay
         }
         else if (flags.HasFlag(SomniumStatusFlags.FsrUpscalerReady))
         {
-            srLine = $"SR: FSR {_cachedStatus.FsrUpscalerVersionMajor}.{_cachedStatus.FsrUpscalerVersionMinor}.{_cachedStatus.FsrUpscalerVersionPatch} " +
+            string versionTag = _cachedStatus.FsrUpscalerVersionMajor >= 4
+                ? $"{_cachedStatus.FsrUpscalerVersionMajor}.{_cachedStatus.FsrUpscalerVersionMinor}.{_cachedStatus.FsrUpscalerVersionPatch} ML"
+                : $"{_cachedStatus.FsrUpscalerVersionMajor}.{_cachedStatus.FsrUpscalerVersionMinor}.{_cachedStatus.FsrUpscalerVersionPatch}";
+            if (_config.FsrProvider.Value == FsrProviderMode.Fsr4Experimental && _cachedStatus.FsrUpscalerVersionMajor < 4)
+            {
+                versionTag += " (FSR4 Fallback)";
+            }
+
+            srLine = $"SR: FSR {versionTag} " +
                      $"[{_config.QualityMode.Value}] {_pipeline.ActiveRenderWidth}x{_pipeline.ActiveRenderHeight} -> {_pipeline.ActiveOutputWidth}x{_pipeline.ActiveOutputHeight} " +
                      $"({_cachedStatus.LastUpscaleGpuMs:0.00}ms)";
         }
         else
         {
-            srLine = $"SR: Standby [{_config.QualityMode.Value}]";
+            string requested = _config.FsrProvider.Value == FsrProviderMode.Fsr4Experimental ? "FSR4 ML" : "FSR3";
+            srLine = $"SR: Standby [{requested} / {_config.QualityMode.Value}]";
         }
 
         string fgLine;
@@ -78,7 +105,10 @@ internal sealed class SomniumOverlay
         }
         else if (flags.HasFlag(SomniumStatusFlags.FsrFrameGenReady))
         {
-            fgLine = _pipeline.IsGameplayCameraActive ? "FG: Armed (Warming)" : "FG: Menu Bypass";
+            if (_pipeline.IsFrameGenBypassedInMenu)
+                fgLine = _pipeline.IsPauseMenuOpen ? "FG: Pause Menu Bypass" : "FG: Menu Bypass";
+            else
+                fgLine = "FG: Armed (Warming)";
         }
         else
         {
@@ -86,7 +116,11 @@ internal sealed class SomniumOverlay
         }
 
         string al2Line;
-        if (!flags.HasFlag(SomniumStatusFlags.AntiLag2Supported))
+        if (!_config.Enabled.Value || !_config.AntiLag2Enabled.Value)
+        {
+            al2Line = "Anti-Lag 2: OFF";
+        }
+        else if (!flags.HasFlag(SomniumStatusFlags.AntiLag2Supported))
         {
             al2Line = "Anti-Lag 2: Not Supported (Non-AMD or Proxy Off)";
         }
@@ -97,11 +131,16 @@ internal sealed class SomniumOverlay
         }
         else
         {
-            al2Line = "Anti-Lag 2: OFF";
+            al2Line = "Anti-Lag 2: Standby";
         }
 
-        string fpsLine = $"Render: {_pipeline.SmoothedRenderFps:0.0} FPS ({_pipeline.SmoothedFrameTimeMs:0.0}ms) | " +
-                         $"Display: {_cachedStatus.EffectivePresentedFps:0.0} FPS";
+        string displayFpsText = _cachedStatus.EffectivePresentedFps > 0.1f
+            ? (flags.HasFlag(SomniumStatusFlags.FsrFrameGenActive)
+                ? $"Display (FG): {_cachedStatus.EffectivePresentedFps:0.0} FPS"
+                : $"Display: {_cachedStatus.EffectivePresentedFps:0.0} FPS")
+            : "Display: -- FPS";
+
+        string fpsLine = $"Render: {_pipeline.SmoothedRenderFps:0.0} FPS ({_pipeline.SmoothedFrameTimeMs:0.0}ms) | {displayFpsText}";
 
         string diagLine = $"HUD: {_pipeline.ActiveHudTextureSummary} | MV:{(_pipeline.LastMotionVectorsEnabled ? "ON" : "OFF")} | SR Ok:{_cachedStatus.UpscaleDispatchCount} Fail:{_cachedStatus.UpscaleFailureCount}";
 
@@ -114,7 +153,7 @@ internal sealed class SomniumOverlay
             $"{al2Line}\n" +
             $"{diagLine}";
 
-        var rect = new Rect(12f, 12f, 560f, 136f);
+        var rect = new Rect(12f, 12f, 600f, 138f);
         GUI.Box(rect, GUIContent.none, _boxStyle);
         GUI.Label(new Rect(rect.x + 10f, rect.y + 6f, rect.width - 20f, rect.height - 12f), text, _textStyle);
     }

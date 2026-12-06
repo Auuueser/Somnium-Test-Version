@@ -38,6 +38,7 @@ add_library(Somnium.Native SHARED
     src/somnium_framegen.cpp
     src/somnium_swapchain_proxy.cpp
     src/somnium_d3d11on12_bridge.cpp
+    src/somnium_dx11_sidecar.cpp
     src/somnium_exports.cpp
 )
 

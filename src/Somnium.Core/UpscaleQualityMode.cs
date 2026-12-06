@@ -13,6 +13,19 @@ public enum UpscaleQualityMode
     Custom = 6
 }
 
+public enum FsrProviderMode
+{
+    /// <summary>
+    /// Default AMD FidelityFX FSR 3.1.6 analytical upscaler (works across all DX12 GPUs).
+    /// </summary>
+    Fsr3 = 0,
+
+    /// <summary>
+    /// Experimental AMD FidelityFX FSR 4.1.2 ML upscaler (requires RDNA 3/4 + AMD SDK 2.4.0+; auto-falls back to FSR 3.1.6 if unsupported).
+    /// </summary>
+    Fsr4Experimental = 1
+}
+
 public enum OutputResolutionMode
 {
     Auto = 0,

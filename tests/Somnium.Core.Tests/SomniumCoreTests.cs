@@ -136,6 +136,50 @@ public class NativeAbiTests
     }
 
     [Fact]
+    public void PreferFsr4Flag_UsesDistinctBit14AndMatchesFsrProviderDefaults()
+    {
+        // Bits 0..13 are already allocated (1u << 9 is MotionVectorsJittered); PreferFsr4 must be bit 14 without collisions.
+        Assert.Equal(1u << 9, (uint)SomniumFrameFlags.MotionVectorsJittered);
+        Assert.Equal(1u << 14, (uint)SomniumFrameFlags.PreferFsr4);
+
+        SomniumFrameFlags existingMask =
+            SomniumFrameFlags.ResetHistory |
+            SomniumFrameFlags.EnableSharpening |
+            SomniumFrameFlags.EnableAutoReactive |
+            SomniumFrameFlags.EnableFrameGeneration |
+            SomniumFrameFlags.FrameGenHudLess |
+            SomniumFrameFlags.FrameGenAsyncCompute |
+            SomniumFrameFlags.EnableAntiLag2 |
+            SomniumFrameFlags.DepthInverted |
+            SomniumFrameFlags.DepthInfinite |
+            SomniumFrameFlags.MotionVectorsJittered |
+            SomniumFrameFlags.FgDebugTearLines |
+            SomniumFrameFlags.FgDebugResetIndicator |
+            SomniumFrameFlags.FgDebugPacing |
+            SomniumFrameFlags.FgDebugView;
+
+        Assert.Equal(0u, (uint)(existingMask & SomniumFrameFlags.PreferFsr4));
+
+        var sub = new SomniumFrameSubmission { Flags = (uint)SomniumFrameFlags.PreferFsr4 };
+        Assert.Equal(1u << 14, sub.Flags);
+
+        var defaults = new SomniumSettings();
+        Assert.Equal(FsrProviderMode.Fsr3, defaults.FsrProvider);
+        Assert.Equal(0, (int)FsrProviderMode.Fsr3);
+        Assert.Equal(1, (int)FsrProviderMode.Fsr4Experimental);
+        Assert.False(defaults.AutoReactiveMaskEnabled);
+        Assert.Equal(0.15f, defaults.Sharpness);
+        Assert.True(defaults.WorldTextFilteringEnabled);
+
+        Assert.Contains("3.1.6", SomniumLocalization.FsrProviderDescription(useChinese: false));
+        Assert.Contains("4.1.2", SomniumLocalization.FsrProviderDescription(useChinese: false));
+        Assert.Contains("3.1.6", SomniumLocalization.FsrProviderDescription(useChinese: true));
+        Assert.Contains("4.1.2", SomniumLocalization.FsrProviderDescription(useChinese: true));
+        Assert.False(string.IsNullOrWhiteSpace(SomniumLocalization.WorldTextFilteringDescription(useChinese: true)));
+        Assert.False(string.IsNullOrWhiteSpace(SomniumLocalization.WorldTextFilteringDescription(useChinese: false)));
+    }
+
+    [Fact]
     public void SettingsClamping_HandlesOutOfRangeInputs()
     {
         var s = new SomniumSettings
@@ -197,5 +241,102 @@ public class NativeAbiTests
             Assert.InRange(plan.RenderWidth, ResolutionPlanner.MinWidth, 3840);
             Assert.InRange(plan.RenderHeight, ResolutionPlanner.MinDimension, 2160);
         }
+    }
+}
+
+public class HdrpUpscaleMathTests
+{
+    [Fact]
+    public void ProjectionJitter_D3D11UvStartsAtTop_ShiftsTexturePixelByExactJitter()
+    {
+        const int width = 1706;
+        const int height = 960;
+        const float jx = 0.375f;
+        const float jy = -0.25f;
+
+        HdrpUpscaleMath.ComputeProjectionJitterOffset(
+            jx, jy, width, height, uvStartsAtTop: true,
+            out float m03, out float m13);
+
+        // Simulate Unity D3D11 renderIntoTexture=true pipeline on center point (ndc_GL = 0, 0):
+        // After jitterMat * proj: ndc_GL = (m03, m13)
+        // After GL.GetGPUProjectionMatrix(..., renderIntoTexture: true): row 1 is negated -> ndc_D3D = (m03, -m13)
+        // D3D11 rasterizer: px = (1 + ndc_D3D.x) * W/2, py = (1 - ndc_D3D.y) * H/2
+        float ndcD3dX = m03;
+        float ndcD3dY = -m13;
+        float deltaPx = ndcD3dX * (width * 0.5f);
+        float deltaPy = -ndcD3dY * (height * 0.5f);
+
+        Assert.InRange(System.Math.Abs(deltaPx - jx), 0f, 1e-4f);
+        Assert.InRange(System.Math.Abs(deltaPy - jy), 0f, 1e-4f);
+    }
+
+    [Fact]
+    public void ProjectionJitter_OpenGlUvStartsAtBottom_FlipsYOffsetSign()
+    {
+        HdrpUpscaleMath.ComputeProjectionJitterOffset(
+            0.25f, 0.25f, 1706, 960, uvStartsAtTop: false,
+            out float m03, out float m13);
+
+        Assert.True(m03 > 0f);
+        Assert.True(m13 < 0f);
+    }
+
+    [Fact]
+    public void MotionVectorScale_MatchesHdrpCurrToPrevConvention()
+    {
+        HdrpUpscaleMath.ComputeMotionVectorScale(1706, 960, out float sx, out float sy);
+        Assert.Equal(-1706f, sx);
+        Assert.Equal(-960f, sy);
+    }
+
+    [Fact]
+    public void PreExposure_ClampsToHdrp14SafeRangeAndHandlesInvalidValues()
+    {
+        Assert.Equal(1.0f, HdrpUpscaleMath.NormalizePreExposure(float.NaN));
+        Assert.Equal(1.0f, HdrpUpscaleMath.NormalizePreExposure(float.PositiveInfinity));
+        Assert.Equal(1.0f, HdrpUpscaleMath.NormalizePreExposure(0f));
+        Assert.Equal(1.0f, HdrpUpscaleMath.NormalizePreExposure(-2f));
+        Assert.Equal(HdrpUpscaleMath.MinPreExposure, HdrpUpscaleMath.NormalizePreExposure(0.05f));
+        Assert.Equal(HdrpUpscaleMath.MaxPreExposure, HdrpUpscaleMath.NormalizePreExposure(8.0f));
+        Assert.Equal(1.25f, HdrpUpscaleMath.NormalizePreExposure(1.25f));
+    }
+
+    [Fact]
+    public void AmdMipBias_MatchesHdrpDynamicResolutionFormula()
+    {
+        float qualityBias = HdrpUpscaleMath.ComputeAmdMipBias(1706, 960, 2560, 1440);
+        float nativeBias = HdrpUpscaleMath.ComputeAmdMipBias(2560, 1440, 2560, 1440);
+        float ultraPerfBias = HdrpUpscaleMath.ComputeAmdMipBias(852, 480, 2560, 1440);
+
+        Assert.InRange(qualityBias, -0.60f, -0.57f);
+        Assert.InRange(nativeBias, -0.01f, 0.01f);
+        Assert.InRange(ultraPerfBias, -1.60f, -1.57f);
+    }
+
+    [Fact]
+    public void FrameGenBypass_BypassesMainMenuAndInGamePauseMenuWhenEnabled()
+    {
+        // Active gameplay -> FG runs
+        Assert.True(HdrpUpscaleMath.ShouldRunFrameGeneration(
+            modEnabled: true, fgEnabled: true, bypassInMenus: true, gameplayCameraActive: true, pauseMenuOpen: false));
+
+        // Main menu (no gameplay camera) -> bypassed
+        Assert.False(HdrpUpscaleMath.ShouldRunFrameGeneration(
+            modEnabled: true, fgEnabled: true, bypassInMenus: true, gameplayCameraActive: false, pauseMenuOpen: false));
+
+        // In-game ESC quick menu open -> bypassed
+        Assert.False(HdrpUpscaleMath.ShouldRunFrameGeneration(
+            modEnabled: true, fgEnabled: true, bypassInMenus: true, gameplayCameraActive: true, pauseMenuOpen: true));
+
+        // Bypass disabled -> runs even when ESC menu open
+        Assert.True(HdrpUpscaleMath.ShouldRunFrameGeneration(
+            modEnabled: true, fgEnabled: true, bypassInMenus: false, gameplayCameraActive: true, pauseMenuOpen: true));
+
+        // Mod or FG disabled -> never runs
+        Assert.False(HdrpUpscaleMath.ShouldRunFrameGeneration(
+            modEnabled: false, fgEnabled: true, bypassInMenus: false, gameplayCameraActive: true, pauseMenuOpen: false));
+        Assert.False(HdrpUpscaleMath.ShouldRunFrameGeneration(
+            modEnabled: true, fgEnabled: false, bypassInMenus: false, gameplayCameraActive: true, pauseMenuOpen: false));
     }
 }

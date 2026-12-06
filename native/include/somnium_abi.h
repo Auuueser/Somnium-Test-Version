@@ -39,7 +39,8 @@ typedef enum SomniumFrameFlags : uint32_t
     SOMNIUM_FRAME_FG_DEBUG_TEAR_LINES      = 1u << 10,
     SOMNIUM_FRAME_FG_DEBUG_RESET_INDICATOR = 1u << 11,
     SOMNIUM_FRAME_FG_DEBUG_PACING          = 1u << 12,
-    SOMNIUM_FRAME_FG_DEBUG_VIEW            = 1u << 13
+    SOMNIUM_FRAME_FG_DEBUG_VIEW            = 1u << 13,
+    SOMNIUM_FRAME_PREFER_FSR4              = 1u << 14
 } SomniumFrameFlags;
 
 typedef enum SomniumRenderEventId : int32_t

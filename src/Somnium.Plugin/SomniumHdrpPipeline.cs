@@ -1,10 +1,13 @@
 using System;
+using System.Collections.Generic;
 using BepInEx.Logging;
 using Somnium.Core;
+using TMPro;
 using UnityEngine;
 using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.HighDefinition;
+using UnityEngine.SceneManagement;
 using Object = UnityEngine.Object;
 
 namespace Somnium.Plugin;
@@ -22,16 +25,6 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 {
     private const uint UberGroupSize = 8;
     private static readonly int DebugFlagsId = Shader.PropertyToID("_DebugFlags");
-    private static readonly string[] DisabledUberKeywords =
-    {
-        "SCREEN_COORD_OVERRIDE",
-        "CHROMATIC_ABERRATION",
-        "VIGNETTE",
-        "LENS_DISTORTION",
-        "ENABLE_ALPHA",
-        "GAMMA2_OUTPUT",
-        "HDR_COLORSPACE_CONVERSION"
-    };
 
     private readonly ManualLogSource _logger;
     private readonly NativeBridge _native;
@@ -61,8 +54,14 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private bool _jitterActiveThisFrame;
     private Matrix4x4 _savedProjection;
     private Matrix4x4 _savedNonJitteredProjection;
+    private Matrix4x4 _savedCleanNonJitteredViewProj;
+    private bool _hasSavedCleanNonJitteredViewProj;
     private bool _savedTransparentJitter;
+    private bool _savedProjectionWasStandardPerspective;
     private Vector2 _currentJitterPixels;
+    private bool _lastPauseMenuOpen;
+    private bool _wasFgAllowedLastFrame;
+    private float _lastPreExposure = 1.0f;
 
     // Staging & output textures
     private RenderTexture? _opaqueStage;
@@ -81,6 +80,12 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private int _uberKernel = -1;
     private ConstantBuffer<ShaderVariablesGlobal>? _privateGlobalCb;
 
+    // Anti-shimmer global anisotropic filtering & world-space font atlas state (restored cleanly on disable/dispose)
+    private bool _anisotropicOverridden;
+    private AnisotropicFiltering _origAnisotropicFiltering;
+    private readonly Dictionary<int, OriginalFontAtlasState> _origFontAtlasStates = new();
+    private bool _loggedFontAtlasUpgrade;
+
     // Frame handoff between BeforePostProcess and AfterPostProcess
     private ulong _lastDispatchedFrameId;
     private int _lastDispatchedUnityFrame = -1;
@@ -97,12 +102,16 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private bool _disposed;
 
     public bool IsGameplayCameraActive => _boundCamera != null && _boundCamera.isActiveAndEnabled;
+    public bool IsPauseMenuOpen => _lastPauseMenuOpen;
+    public bool IsFrameGenBypassedInMenu => _settings.FrameGenBypassInMenus && (!IsGameplayCameraActive || _lastPauseMenuOpen);
     public bool LastMotionVectorsEnabled => _lastMotionVectorsEnabled;
     public string ActiveHudTextureSummary
     {
         get
         {
-            Texture? tex = HUDManager.Instance?.playerScreenTexture?.texture;
+            HUDManager? hud = HUDManager.Instance;
+            UnityEngine.UI.RawImage? screen = hud != null ? hud.playerScreenTexture : null;
+            Texture? tex = screen != null ? screen.texture : null;
             return tex != null ? $"{tex.name} ({tex.width}x{tex.height})" : "none";
         }
     }
@@ -130,6 +139,18 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
         RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
         RenderPipelineManager.endCameraRendering += OnEndCameraRendering;
+        Canvas.willRenderCanvases += OnWillRenderCanvases;
+        SceneManager.sceneLoaded += OnSceneLoaded;
+
+        if (_settings.Enabled)
+        {
+            ApplyGlobalAnisotropicFiltering();
+            if (_settings.WorldTextFilteringEnabled)
+            {
+                ApplyWorldTextFontAtlasFiltering();
+            }
+        }
+
         _logger.LogInfo("Somnium HDRP 14 pipeline hooks installed.");
     }
 
@@ -141,6 +162,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         if (!settings.Enabled)
         {
             RestoreCameraOverrides();
+            RestoreGlobalAnisotropicFiltering();
+            RestoreWorldTextFontAtlasFiltering();
             _hudPresenter.Restore();
             _resController.Restore();
             _native.SetFrameGenerationState(false, SomniumFrameFlags.None);
@@ -148,6 +171,15 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         }
         else
         {
+            ApplyGlobalAnisotropicFiltering();
+            if (settings.WorldTextFilteringEnabled)
+            {
+                ApplyWorldTextFontAtlasFiltering();
+            }
+            else
+            {
+                RestoreWorldTextFontAtlasFiltering();
+            }
             PushFrameGenUserState();
         }
     }
@@ -179,10 +211,17 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
             if (_boundCamera != null)
             {
+                if (_settings.WorldTextFilteringEnabled)
+                {
+                    ApplyWorldTextFontAtlasFiltering();
+                }
+
                 if (!_loggedFirstCameraBind || _settings.VerboseLogging)
                 {
                     _loggedFirstCameraBind = true;
-                    _logger.LogInfo($"Somnium bound gameplay camera: '{_boundCamera.name}' ({_boundCamera.pixelWidth}x{_boundCamera.pixelHeight}, targetTex={_boundCamera.targetTexture?.width}x{_boundCamera.targetTexture?.height}).");
+                    RenderTexture? camTarget = _boundCamera.targetTexture;
+                    string targetSummary = camTarget != null ? $"{camTarget.width}x{camTarget.height}" : "none";
+                    _logger.LogInfo($"Somnium bound gameplay camera: '{_boundCamera.name}' ({_boundCamera.pixelWidth}x{_boundCamera.pixelHeight}, targetTex={targetSummary}).");
                 }
             }
             else
@@ -191,22 +230,102 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             }
         }
 
-        // 3. Refresh resolution ownership & push FG menu bypass state
+        // 3. Refresh resolution ownership, apply pre-frame HDRP overrides, & push FG menu bypass state
         if (_boundCamera != null)
         {
-            _resController.Refresh(_settings, _boundCamera);
+            ResolutionPlan plan = _resController.Refresh(_settings, _boundCamera);
             _hudPresenter.ObserveCameraTarget(_boundCamera.targetTexture);
+
+            bool runUpscaler = _settings.SuperResolutionEnabled && _settings.QualityMode != UpscaleQualityMode.Off;
+            if (runUpscaler)
+            {
+                int renderW = plan.RenderWidth > 0
+                    ? plan.RenderWidth
+                    : (_boundCamera.targetTexture != null ? _boundCamera.targetTexture.width : _boundCamera.pixelWidth);
+                int renderH = plan.RenderHeight > 0
+                    ? plan.RenderHeight
+                    : (_boundCamera.targetTexture != null ? _boundCamera.targetTexture.height : _boundCamera.pixelHeight);
+                int outW = plan.OutputWidth >= renderW ? plan.OutputWidth : Math.Max(Screen.width, renderW);
+                int outH = plan.OutputHeight >= renderH ? plan.OutputHeight : Math.Max(Screen.height, renderH);
+                ApplyCameraOverrides(_boundCamera, renderW, renderH, outW, outH);
+            }
+            else
+            {
+                RestoreCameraOverrides();
+            }
         }
 
+        _lastPauseMenuOpen = DetectPauseMenuOpen();
         PushFrameGenUserState();
+    }
+
+    /// <summary>
+    /// Runs in LateUpdate (after Terminal.Update() and before Canvas.SendWillRenderCanvases())
+    /// so HUDManager.Instance.playerScreenTexture is restored to Somnium_HudDisplay BEFORE Unity bakes CanvasRenderer!
+    /// </summary>
+    public void OnLateFrameUpdate()
+    {
+        if (_disposed || !_settings.Enabled)
+            return;
+
+        if (_settings.SuperResolutionEnabled && _settings.QualityMode != UpscaleQualityMode.Off)
+        {
+            Camera? bound = _boundCamera;
+            if (bound != null)
+            {
+                _hudPresenter.ObserveCameraTarget(bound.targetTexture);
+            }
+            _hudPresenter.RefreshBeforeUiRender();
+        }
+    }
+
+    private void OnWillRenderCanvases()
+    {
+        if (_disposed || !_settings.Enabled)
+            return;
+
+        if (_settings.SuperResolutionEnabled && _settings.QualityMode != UpscaleQualityMode.Off)
+        {
+            Camera? bound = _boundCamera;
+            if (bound != null)
+            {
+                _hudPresenter.ObserveCameraTarget(bound.targetTexture);
+            }
+            _hudPresenter.RefreshBeforeUiRender();
+        }
+    }
+
+    private bool ShouldRunFrameGenerationNow()
+    {
+        return HdrpUpscaleMath.ShouldRunFrameGeneration(
+            _settings.Enabled,
+            _settings.FrameGenerationEnabled,
+            _settings.FrameGenBypassInMenus,
+            IsGameplayCameraActive,
+            _lastPauseMenuOpen);
+    }
+
+    private static bool DetectPauseMenuOpen()
+    {
+        GameNetworkManager? gnm = GameNetworkManager.Instance;
+        if (gnm == null)
+            return false;
+        GameNetcodeStuff.PlayerControllerB? localPlayer = gnm.localPlayerController;
+        if (localPlayer == null)
+            return false;
+        QuickMenuManager? quickMenu = localPlayer.quickMenuManager;
+        return quickMenu != null && quickMenu.isMenuOpen;
     }
 
     private void PushFrameGenUserState()
     {
-        bool inGameplay = _boundCamera != null && _boundCamera.isActiveAndEnabled;
-        bool fgAllowed = _settings.Enabled
-            && _settings.FrameGenerationEnabled
-            && (!_settings.FrameGenBypassInMenus || inGameplay);
+        bool fgAllowed = ShouldRunFrameGenerationNow();
+        if (fgAllowed && !_wasFgAllowedLastFrame)
+        {
+            // Clean temporal reset on returning from main menu / ESC pause without tearing down FG context
+            _frameTracker.ForceReset();
+        }
+        _wasFgAllowedLastFrame = fgAllowed;
 
         SomniumFrameFlags dbgFlags = _settings.FrameGenDebugView switch
         {
@@ -222,11 +341,14 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
     private static Camera? ResolveGameplayCamera()
     {
-        Camera? cam = StartOfRound.Instance?.activeCamera;
+        StartOfRound? sor = StartOfRound.Instance;
+        Camera? cam = sor != null ? sor.activeCamera : null;
         if (IsEligibleGameplayCamera(cam))
             return cam;
 
-        cam = GameNetworkManager.Instance?.localPlayerController?.gameplayCamera;
+        GameNetworkManager? gnm = GameNetworkManager.Instance;
+        GameNetcodeStuff.PlayerControllerB? localPlayer = gnm != null ? gnm.localPlayerController : null;
+        cam = localPlayer != null ? localPlayer.gameplayCamera : null;
         if (IsEligibleGameplayCamera(cam))
             return cam;
 
@@ -254,14 +376,26 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
     private void OnBeginCameraRendering(ScriptableRenderContext context, Camera camera)
     {
-        if (_disposed || !_settings.Enabled)
+        if (_disposed || !_settings.Enabled || camera == null)
             return;
+
+        // Clear destroyed camera reference safely (never use C# ?. on UnityEngine.Object!)
+        if (!ReferenceEquals(_boundCamera, null) && _boundCamera == null)
+        {
+            RestoreCameraOverrides();
+            _boundCamera = null;
+            _hudPresenter.Restore();
+        }
 
         // Refresh HUD RawImage right before UI camera draws so Terminal.Update() never steals back the low-res RT
         if (camera != _boundCamera)
         {
             if (_settings.SuperResolutionEnabled && _settings.QualityMode != UpscaleQualityMode.Off)
             {
+                if (_boundCamera != null)
+                {
+                    _hudPresenter.ObserveCameraTarget(_boundCamera.targetTexture);
+                }
                 _hudPresenter.RefreshBeforeUiRender();
             }
             return;
@@ -277,44 +411,149 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             return;
         }
 
-        int renderW = camera.targetTexture != null ? camera.targetTexture.width : camera.pixelWidth;
-        int renderH = camera.targetTexture != null ? camera.targetTexture.height : camera.pixelHeight;
+        HDCamera? hdCamera = HDCamera.GetOrCreate(camera, 0);
+        int renderW = hdCamera != null && hdCamera.actualWidth > 0
+            ? hdCamera.actualWidth
+            : (camera.targetTexture != null ? camera.targetTexture.width : camera.pixelWidth);
+        int renderH = hdCamera != null && hdCamera.actualHeight > 0
+            ? hdCamera.actualHeight
+            : (camera.targetTexture != null ? camera.targetTexture.height : camera.pixelHeight);
         ResolutionPlan plan = _resController.CurrentPlan;
-        int outW = plan.OutputWidth >= renderW ? plan.OutputWidth : Screen.width;
-        int outH = plan.OutputHeight >= renderH ? plan.OutputHeight : Screen.height;
+        int outW = plan.OutputWidth >= renderW ? plan.OutputWidth : Math.Max(Screen.width, renderW);
+        int outH = plan.OutputHeight >= renderH ? plan.OutputHeight : Math.Max(Screen.height, renderH);
 
-        ApplyCameraOverrides(camera, renderW, outW);
+        ApplyCameraOverrides(camera, renderW, renderH, outW, outH);
+        if (hdCamera != null && _boundCameraData != null)
+        {
+            hdCamera.globalMipBias = _boundCameraData.materialMipBias;
+        }
 
         int phases = _native.GetJitterPhaseCount(renderW, outW);
         _native.GetJitterOffset(_renderJitterStep++, phases, out float jx, out float jy);
         _currentJitterPixels = new Vector2(jx, jy);
 
+        // Apply Halton jitter to BOTH camera.projectionMatrix (so world-space Canvas / TextMeshPro ship screens
+        // reading UNITY_MATRIX_VP get the EXACT same subpixel jitter as 3D HDRP geometry!) AND hdCamera.mainViewConstants.
+        // We save the clean unjittered nonJitteredViewProjMatrix computed by HDCamera.Update() and restore BOTH
+        // camera.projectionMatrix and nonJitteredViewProjMatrix right in BeforePostProcess + OnEndCameraRendering,
+        // so HDRP's RestoreNonJitteredPass NEVER poisons nonJitteredViewProjMatrix or next frame's prevViewProjMatrix!
         _savedProjection = camera.projectionMatrix;
         _savedNonJitteredProjection = camera.nonJitteredProjectionMatrix;
         _savedTransparentJitter = camera.useJitteredProjectionMatrixForTransparentRendering;
+        _savedProjectionWasStandardPerspective = IsStandardPerspectiveProjection(camera, in _savedProjection);
+        _hasSavedCleanNonJitteredViewProj = false;
+
+        HdrpUpscaleMath.ComputeProjectionJitterOffset(
+            jx, jy, renderW, renderH,
+            SystemInfo.graphicsUVStartsAtTop,
+            out float projOffsetX, out float projOffsetY);
 
         Matrix4x4 jitterMat = Matrix4x4.identity;
-        jitterMat.m03 = (2.0f * jx) / Math.Max(1, renderW);
-        jitterMat.m13 = (-2.0f * jy) / Math.Max(1, renderH);
+        jitterMat.m03 = projOffsetX;
+        jitterMat.m13 = projOffsetY;
+        Matrix4x4 jitteredProj = jitterMat * _savedProjection;
 
         camera.nonJitteredProjectionMatrix = _savedProjection;
-        camera.projectionMatrix = jitterMat * _savedProjection;
+        camera.projectionMatrix = jitteredProj;
         camera.useJitteredProjectionMatrixForTransparentRendering = true;
+
+        if (hdCamera != null && hdCamera.mainViewConstants.viewMatrix.m33 != 0f)
+        {
+            _savedCleanNonJitteredViewProj = hdCamera.mainViewConstants.nonJitteredViewProjMatrix;
+            _hasSavedCleanNonJitteredViewProj = true;
+
+            Matrix4x4 gpuJitteredProj = GL.GetGPUProjectionMatrix(jitteredProj, renderIntoTexture: true);
+            Matrix4x4 viewMat = hdCamera.mainViewConstants.viewMatrix;
+            Matrix4x4 viewProj = gpuJitteredProj * viewMat;
+
+            hdCamera.mainViewConstants.projMatrix = gpuJitteredProj;
+            hdCamera.mainViewConstants.invProjMatrix = gpuJitteredProj.inverse;
+            hdCamera.mainViewConstants.viewProjMatrix = viewProj;
+            hdCamera.mainViewConstants.invViewProjMatrix = viewProj.inverse;
+            hdCamera.mainViewConstants.nonJitteredViewProjMatrix = _savedCleanNonJitteredViewProj;
+
+            float aspect = HDUtils.ProjectionMatrixAspect(in gpuJitteredProj);
+            hdCamera.mainViewConstants.pixelCoordToViewDirWS =
+                hdCamera.ComputePixelCoordToWorldSpaceViewDirectionMatrix(
+                    hdCamera.mainViewConstants,
+                    hdCamera.screenSize,
+                    aspect,
+                    cameraRelativeRendering: 1);
+
+            if (hdCamera.m_XRViewConstants != null && hdCamera.m_XRViewConstants.Length > 0)
+            {
+                hdCamera.m_XRViewConstants[0] = hdCamera.mainViewConstants;
+            }
+
+            hdCamera.UpdateFrustum(in hdCamera.mainViewConstants);
+            hdCamera.taaJitter = new Vector4(
+                -jx,
+                -jy,
+                -jx / Math.Max(1, renderW),
+                -jy / Math.Max(1, renderH));
+        }
+
         _jitterActiveThisFrame = true;
+    }
+
+    private void RestoreJitterProjectionState(Camera camera, HDCamera? hdCamera)
+    {
+        if (!_jitterActiveThisFrame || camera == null)
+            return;
+
+        if (_savedProjectionWasStandardPerspective)
+        {
+            camera.ResetProjectionMatrix();
+        }
+        else
+        {
+            camera.projectionMatrix = _savedProjection;
+        }
+        camera.nonJitteredProjectionMatrix = _savedNonJitteredProjection;
+        camera.useJitteredProjectionMatrixForTransparentRendering = _savedTransparentJitter;
+
+        if (_hasSavedCleanNonJitteredViewProj && hdCamera != null)
+        {
+            hdCamera.mainViewConstants.nonJitteredViewProjMatrix = _savedCleanNonJitteredViewProj;
+            if (hdCamera.m_XRViewConstants != null && hdCamera.m_XRViewConstants.Length > 0)
+            {
+                hdCamera.m_XRViewConstants[0].nonJitteredViewProjMatrix = _savedCleanNonJitteredViewProj;
+            }
+        }
+
+        _jitterActiveThisFrame = false;
+        _hasSavedCleanNonJitteredViewProj = false;
     }
 
     private void OnEndCameraRendering(ScriptableRenderContext context, Camera camera)
     {
         if (_jitterActiveThisFrame && camera == _boundCamera && camera != null)
         {
-            camera.projectionMatrix = _savedProjection;
-            camera.nonJitteredProjectionMatrix = _savedNonJitteredProjection;
-            camera.useJitteredProjectionMatrixForTransparentRendering = _savedTransparentJitter;
-            _jitterActiveThisFrame = false;
+            HDCamera? hdCamera = HDCamera.GetOrCreate(camera, 0);
+            RestoreJitterProjectionState(camera, hdCamera);
         }
     }
 
-    private void ApplyCameraOverrides(Camera camera, int renderW, int displayW)
+    private static bool IsStandardPerspectiveProjection(Camera camera, in Matrix4x4 currentProj)
+    {
+        if (camera.orthographic || camera.usePhysicalProperties)
+            return false;
+
+        Matrix4x4 expected = Matrix4x4.Perspective(
+            camera.fieldOfView,
+            camera.aspect,
+            camera.nearClipPlane,
+            camera.farClipPlane);
+
+        for (int i = 0; i < 16; i++)
+        {
+            if (Mathf.Abs(currentProj[i] - expected[i]) > 1e-4f)
+                return false;
+        }
+        return true;
+    }
+
+    private void ApplyCameraOverrides(Camera camera, int renderW, int renderH, int displayW, int displayH)
     {
         HDAdditionalCameraData? hdData = camera.GetComponent<HDAdditionalCameraData>();
         if (hdData == null)
@@ -333,9 +572,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         }
 
         hdData.antialiasing = HDAdditionalCameraData.AntialiasingMode.None;
-        float ratio = (float)renderW / Math.Max(1, displayW);
-        float amdMipBias = Mathf.Log(Mathf.Clamp(ratio, 0.25f, 1.0f), 2f) - 1.0f;
-        hdData.materialMipBias = Mathf.Clamp(_origMipBias + amdMipBias, -3.0f, 0.0f);
+        float amdMipBias = HdrpUpscaleMath.ComputeAmdMipBias(renderW, renderH, displayW, displayH);
+        hdData.materialMipBias = Mathf.Clamp(_origMipBias + amdMipBias, HdrpUpscaleMath.MinMipBias, HdrpUpscaleMath.MaxMipBias);
 
         // Force HDRP 14 MotionVectors ON even when Antialiasing is None (required for crisp FSR 3.1 SR & FSR 3 FG!)
         hdData.customRenderingSettings = true;
@@ -431,7 +669,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             return;
 
         bool runUpscale = _settings.SuperResolutionEnabled && _settings.QualityMode != UpscaleQualityMode.Off;
-        bool runFg = _settings.FrameGenerationEnabled;
+        bool runFg = ShouldRunFrameGenerationNow();
         if (!runUpscale && !runFg)
             return;
 
@@ -482,7 +720,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         float deltaMs = Mathf.Clamp(Time.unscaledDeltaTime * 1000f, 0.1f, 1000f);
         bool resetHistory = _frameTracker.AdvanceFrame(pose, deltaMs, forceReset: false, out ulong frameId, out _);
 
-        SomniumFrameFlags flags = SomniumFrameFlags.DepthInverted;
+        SomniumFrameFlags flags = SystemInfo.usesReversedZBuffer ? SomniumFrameFlags.DepthInverted : SomniumFrameFlags.None;
         if (resetHistory) flags |= SomniumFrameFlags.ResetHistory;
         if (_settings.SharpnessEnabled) flags |= SomniumFrameFlags.EnableSharpening;
         if (_settings.AutoReactiveMaskEnabled && _hasOpaqueThisFrame && _opaqueCaptureUnityFrame == Time.frameCount)
@@ -491,8 +729,13 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         if (_settings.FrameGenUiMode == FrameGenUiMode.HudLess) flags |= SomniumFrameFlags.FrameGenHudLess;
         if (_settings.FrameGenAsyncCompute) flags |= SomniumFrameFlags.FrameGenAsyncCompute;
         if (_settings.AntiLag2Enabled) flags |= SomniumFrameFlags.EnableAntiLag2;
+        if (_settings.FsrProvider == FsrProviderMode.Fsr4Experimental)
+            flags |= SomniumFrameFlags.PreferFsr4;
 
         bool useOpaque = (flags & SomniumFrameFlags.EnableAutoReactive) != 0 && _opaqueStage != null;
+        float preExposure = ReadHdrpPreExposure(ctx.hdCamera);
+        _lastPreExposure = preExposure;
+        HdrpUpscaleMath.ComputeMotionVectorScale(renderW, renderH, out float mvScaleX, out float mvScaleY);
 
         var submission = new SomniumFrameSubmission
         {
@@ -509,16 +752,18 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             RenderHeight = (uint)renderH,
             OutputWidth = (uint)outW,
             OutputHeight = (uint)outH,
-            JitterOffsetX = runUpscale ? _currentJitterPixels.x : 0f,
-            JitterOffsetY = runUpscale ? _currentJitterPixels.y : 0f,
+            JitterOffsetX = (runUpscale && _jitterActiveThisFrame) ? _currentJitterPixels.x : 0f,
+            JitterOffsetY = (runUpscale && _jitterActiveThisFrame) ? _currentJitterPixels.y : 0f,
             // Unity HDRP motion vectors are in UV space [0,1] pointing prev -> curr; FSR expects pixel-space curr -> prev
-            MotionVectorScaleX = -renderW,
-            MotionVectorScaleY = -renderH,
-            CameraNear = Mathf.Max(0.01f, cam.nearClipPlane),
-            CameraFar = Mathf.Max(cam.nearClipPlane + 1f, cam.farClipPlane),
+            MotionVectorScaleX = mvScaleX,
+            MotionVectorScaleY = mvScaleY,
+            // Clamp cameraNear >= 0.1f for FSR depth separation (matches LCFSR FsrCameraContract.MinimumNearPlane;
+            // avoids Lethal Company's 0.03f nearClip triggering 4,700+ FFX depth-separation edge shimmer warnings).
+            CameraNear = Mathf.Max(0.1f, cam.nearClipPlane),
+            CameraFar = Mathf.Max(Mathf.Max(0.1f, cam.nearClipPlane) + 1f, cam.farClipPlane),
             CameraFovVerticalRadians = cam.fieldOfView * Mathf.Deg2Rad,
             FrameTimeDeltaMs = deltaMs,
-            PreExposure = 1.0f,
+            PreExposure = preExposure,
             Sharpness = _settings.ClampedSharpness,
             CameraPosX = pos.x,
             CameraPosY = pos.y,
@@ -542,15 +787,23 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         if (!_loggedFirstUpscaleDispatch)
         {
             _loggedFirstUpscaleDispatch = true;
+            Vector4 rtScale = ctx.hdCamera.historyRTHandleProperties.rtHandleScale;
             _logger.LogInfo(
                 $"Somnium first frame dispatched: SR={runUpscale} ({renderW}x{renderH} -> {outW}x{outH}), " +
                 $"colorBacking={colorRt.width}x{colorRt.height}, depthBacking={depthRt.width}x{depthRt.height}, " +
-                $"mvBacking={mvRt.width}x{mvRt.height}, mvEnabled={_lastMotionVectorsEnabled}, FG={runFg}, AutoReactive={useOpaque}.");
+                $"mvBacking={mvRt.width}x{mvRt.height}, mvEnabled={_lastMotionVectorsEnabled}, " +
+                $"jitter=({submission.JitterOffsetX:0.###},{submission.JitterOffsetY:0.###}), " +
+                $"preExp={preExposure:0.###}, mipBias={ctx.hdCamera.globalMipBias:0.###}, " +
+                $"rtScale=({rtScale.x:0.###},{rtScale.y:0.###}), FG={runFg}, AutoReactive={useOpaque}, Provider={_settings.FsrProvider}.");
         }
 
         _lastDispatchedFrameId = frameId;
         _lastDispatchedUnityFrame = Time.frameCount;
         _dispatchedUpscaleThisFrame = runUpscale;
+
+        // Restore unjittered camera.projectionMatrix & nonJitteredViewProjMatrix RIGHT HERE at BeforePostProcess,
+        // BEFORE HDRP's post-process RestoreNonJitteredPass runs UpdateAllViewConstants(false)!
+        RestoreJitterProjectionState(cam, ctx.hdCamera);
     }
 
     internal void ExecuteDisplayTransformAndHudLess(CustomPassContext ctx)
@@ -580,6 +833,10 @@ internal sealed class SomniumHdrpPipeline : IDisposable
                     _logger.LogInfo($"Somnium HDRP UberPost display transform active ({outW}x{outH}, fmt={displayRt.graphicsFormat}).");
                 }
             }
+            else
+            {
+                _hudPresenter.Restore();
+            }
         }
         else
         {
@@ -595,12 +852,28 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
         // Feed the clean HUD-less display-domain world texture into FSR 3 Frame Generation
         // Convert linear HDRP display output (B10G11R11) to sRGB-encoded R8G8B8A8 matching the DXGI swapchain backbuffer!
-        if (_settings.FrameGenerationEnabled &&
+        if (ShouldRunFrameGenerationNow() &&
             _settings.FrameGenUiMode == FrameGenUiMode.HudLess &&
             hudLessSource != null &&
             EnsureHudLessSrgbTarget(outW, outH))
         {
-            ctx.cmd.Blit(hudLessSource, _hudLessSrgbRt!);
+            // Unity D3D11 offscreen RTs are Y-inverted (row 0 = bottom), while DXGI SwapChain backbuffers are
+            // right-side-up (row 0 = top). Flip Y during the linear->sRGB blit so FSR 3 FG HUD-less matches backbuffer.
+            ctx.cmd.Blit(hudLessSource, _hudLessSrgbRt!, new Vector2(1f, -1f), new Vector2(0f, 1f));
+            // Unbind _hudLessSrgbRt from D3D11 OMSetRenderTargets and restore HDRP's RT/viewport
+            // BEFORE EventPrepareFrameGen reads _hudLessSrgbRt on native D3D11 / sidecar DX12!
+            if (ctx.cameraColorBuffer != null && ctx.cameraDepthBuffer != null)
+            {
+                CoreUtils.SetRenderTarget(ctx.cmd, ctx.cameraColorBuffer, ctx.cameraDepthBuffer);
+            }
+            else if (ctx.cameraColorBuffer != null)
+            {
+                CoreUtils.SetRenderTarget(ctx.cmd, ctx.cameraColorBuffer);
+            }
+            else
+            {
+                ctx.cmd.SetRenderTarget(BuiltinRenderTextureType.None);
+            }
             var fgHudLessPayload = new SomniumFrameSubmission
             {
                 StructSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<SomniumFrameSubmission>(),
@@ -612,6 +885,31 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             };
             IntPtr ptr = _native.StageSubmission(in fgHudLessPayload);
             ctx.cmd.IssuePluginEventAndData(_native.RenderEventFunc, NativeBridge.EventPrepareFrameGen, ptr);
+        }
+    }
+
+    private float ReadHdrpPreExposure(HDCamera hdCamera)
+    {
+        try
+        {
+            if (RenderPipelineManager.currentPipeline is not HDRenderPipeline pipeline)
+                return _lastPreExposure;
+
+            RTHandle? exposureTexture = pipeline.GetExposureTexture(hdCamera);
+            RenderTexture? exposureRt = exposureTexture?.rt;
+            if (exposureRt == null || !exposureRt.IsCreated() ||
+                exposureRt.width != 1 || exposureRt.height != 1)
+            {
+                return _lastPreExposure;
+            }
+
+            // Match HDRP 14's built-in DLSS integration: enqueue 1x1 GPU readback before consuming latest completed value
+            hdCamera.RequestGpuExposureValue(exposureTexture);
+            return HdrpUpscaleMath.NormalizePreExposure(hdCamera.GpuExposureValue());
+        }
+        catch
+        {
+            return 1.0f;
         }
     }
 
@@ -658,8 +956,9 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         _privateGlobalCb!.UpdateData(ctx.cmd, in globalState);
         _privateGlobalCb.Set(ctx.cmd, uber, HDShaderIDs._ShaderVariablesGlobal);
 
+        bool applyLut = pipeline.m_ColorGradingFS || pipeline.m_TonemappingFS;
         ctx.cmd.SetComputeTextureParam(uber, _uberKernel, HDShaderIDs._LogLut3D, lut);
-        ctx.cmd.SetComputeVectorParam(uber, HDShaderIDs._LogLut3D_Params, new Vector4(1f / lutSize, lutSize - 1f, postExposure, 1f));
+        ctx.cmd.SetComputeVectorParam(uber, HDShaderIDs._LogLut3D_Params, new Vector4(1f / lutSize, lutSize - 1f, postExposure, applyLut ? 1f : 0f));
         ctx.cmd.SetComputeVectorParam(uber, HDShaderIDs._DistortionParams1, Vector4.zero);
         ctx.cmd.SetComputeVectorParam(uber, HDShaderIDs._DistortionParams2, Vector4.zero);
         ctx.cmd.SetComputeTextureParam(uber, _uberKernel, HDShaderIDs._ChromaSpectralLut, Texture2D.blackTexture);
@@ -691,7 +990,9 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
     private bool EnsurePrivateUberShader(HDRenderPipeline pipeline)
     {
-        ComputeShader? src = pipeline.defaultResources?.shaders?.uberPostCS;
+        HDRenderPipelineRuntimeResources? defaultRes = pipeline.defaultResources;
+        HDRenderPipelineRuntimeResources.ShaderResources? shaders = defaultRes != null ? defaultRes.shaders : null;
+        ComputeShader? src = shaders != null ? shaders.uberPostCS : null;
         if (src == null)
             return false;
 
@@ -704,8 +1005,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         _sourceUberCs = src;
         _clonedUberCs = Object.Instantiate(src);
         _clonedUberCs.hideFlags = HideFlags.HideAndDontSave;
-        foreach (string kw in DisabledUberKeywords)
-            _clonedUberCs.DisableKeyword(kw);
+        // Clear ALL keywords on the private clone (matches HDRP DoUberPost & LCFSR) so no stale BLOOM/VIGNETTE/DISTORTION/GAMMA2 keywords leak in
+        _clonedUberCs.shaderKeywords = Array.Empty<string>();
 
         _uberKernel = _clonedUberCs.FindKernel("Uber");
         _privateGlobalCb ??= new ConstantBuffer<ShaderVariablesGlobal>();
@@ -815,9 +1116,30 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             enableRandomWrite = false
         };
 
-        _uberInputStage = new RenderTexture(inDesc) { name = "Somnium_UberIn", hideFlags = HideFlags.HideAndDontSave };
-        _uberOutputStage = new RenderTexture(outDesc) { name = "Somnium_UberOut", hideFlags = HideFlags.HideAndDontSave };
-        _hudDisplayRt = new RenderTexture(hudDesc) { name = "Somnium_HudDisplay", hideFlags = HideFlags.HideAndDontSave };
+        _uberInputStage = new RenderTexture(inDesc)
+        {
+            name = "Somnium_UberIn",
+            filterMode = FilterMode.Bilinear,
+            wrapMode = TextureWrapMode.Clamp,
+            anisoLevel = 0,
+            hideFlags = HideFlags.HideAndDontSave
+        };
+        _uberOutputStage = new RenderTexture(outDesc)
+        {
+            name = "Somnium_UberOut",
+            filterMode = FilterMode.Bilinear,
+            wrapMode = TextureWrapMode.Clamp,
+            anisoLevel = 0,
+            hideFlags = HideFlags.HideAndDontSave
+        };
+        _hudDisplayRt = new RenderTexture(hudDesc)
+        {
+            name = "Somnium_HudDisplay",
+            filterMode = FilterMode.Bilinear,
+            wrapMode = TextureWrapMode.Clamp,
+            anisoLevel = 0,
+            hideFlags = HideFlags.HideAndDontSave
+        };
 
         return _uberInputStage.Create() && _uberOutputStage.Create() && _hudDisplayRt.Create();
     }
@@ -843,6 +1165,9 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         var rt = new RenderTexture(desc)
         {
             name = "Somnium_HudLessSrgb",
+            filterMode = FilterMode.Bilinear,
+            wrapMode = TextureWrapMode.Clamp,
+            anisoLevel = 0,
             hideFlags = HideFlags.HideAndDontSave
         };
         if (!rt.Create())
@@ -852,6 +1177,214 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         }
         _hudLessSrgbRt = rt;
         return true;
+    }
+
+    private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
+    {
+        if (_disposed || !_settings.Enabled)
+            return;
+
+        ApplyGlobalAnisotropicFiltering();
+        if (_settings.WorldTextFilteringEnabled)
+        {
+            ApplyWorldTextFontAtlasFiltering();
+        }
+    }
+
+    private void ApplyGlobalAnisotropicFiltering()
+    {
+        if (!_anisotropicOverridden)
+        {
+            _origAnisotropicFiltering = QualitySettings.anisotropicFiltering;
+            _anisotropicOverridden = true;
+        }
+
+        if (QualitySettings.anisotropicFiltering != AnisotropicFiltering.ForceEnable)
+        {
+            QualitySettings.anisotropicFiltering = AnisotropicFiltering.ForceEnable;
+        }
+    }
+
+    private void RestoreGlobalAnisotropicFiltering()
+    {
+        if (!_anisotropicOverridden)
+            return;
+
+        QualitySettings.anisotropicFiltering = _origAnisotropicFiltering;
+        _anisotropicOverridden = false;
+    }
+
+    private void ApplyWorldTextFontAtlasFiltering()
+    {
+        try
+        {
+            PruneDeadFontAtlasRecords();
+            int upgradedCount = 0;
+
+            TMP_FontAsset[] tmpFonts = Resources.FindObjectsOfTypeAll<TMP_FontAsset>();
+            foreach (TMP_FontAsset fontAsset in tmpFonts)
+            {
+                if (fontAsset == null)
+                    continue;
+
+                if (fontAsset.atlasTexture is Texture2D primaryAtlas)
+                {
+                    upgradedCount += UpgradeFontAtlasTexture(primaryAtlas) ? 1 : 0;
+                }
+
+                Texture2D[]? atlases = fontAsset.atlasTextures;
+                if (atlases != null)
+                {
+                    for (int i = 0; i < atlases.Length; i++)
+                    {
+                        if (atlases[i] != null)
+                        {
+                            upgradedCount += UpgradeFontAtlasTexture(atlases[i]) ? 1 : 0;
+                        }
+                    }
+                }
+            }
+
+            Font[] legacyFonts = Resources.FindObjectsOfTypeAll<Font>();
+            foreach (Font font in legacyFonts)
+            {
+                if (font != null && font.material != null && font.material.mainTexture is Texture2D fontTex)
+                {
+                    upgradedCount += UpgradeFontAtlasTexture(fontTex) ? 1 : 0;
+                }
+            }
+
+            Texture2D[] textures = Resources.FindObjectsOfTypeAll<Texture2D>();
+            foreach (Texture2D tex in textures)
+            {
+                if (tex == null || (tex.anisoLevel >= 16 && tex.filterMode == FilterMode.Trilinear))
+                    continue;
+
+                if (IsLikelyFontAtlasTextureName(tex.name, tex.filterMode))
+                {
+                    upgradedCount += UpgradeFontAtlasTexture(tex) ? 1 : 0;
+                }
+            }
+
+            if (upgradedCount > 0 && (!_loggedFontAtlasUpgrade || _settings.VerboseLogging))
+            {
+                _loggedFontAtlasUpgrade = true;
+                _logger.LogInfo($"Somnium upgraded {upgradedCount} world-space font atlas texture(s) to Trilinear + 16x Anisotropic Filtering.");
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning($"World-space font atlas filtering scan skipped: {ex.Message}");
+        }
+    }
+
+    private bool UpgradeFontAtlasTexture(Texture2D tex)
+    {
+        if (tex == null || tex.width <= 1 || tex.height <= 1)
+            return false;
+
+        int id = tex.GetInstanceID();
+        if (!_origFontAtlasStates.TryGetValue(id, out OriginalFontAtlasState existing) || !ReferenceEquals(existing.Texture, tex))
+        {
+            _origFontAtlasStates[id] = new OriginalFontAtlasState(tex, tex.filterMode, tex.anisoLevel);
+        }
+
+        bool changed = false;
+        if (tex.filterMode != FilterMode.Trilinear)
+        {
+            tex.filterMode = FilterMode.Trilinear;
+            changed = true;
+        }
+        if (tex.anisoLevel < 16)
+        {
+            tex.anisoLevel = 16;
+            changed = true;
+        }
+        return changed;
+    }
+
+    private static bool IsLikelyFontAtlasTextureName(string? name, FilterMode currentFilter)
+    {
+        if (string.IsNullOrEmpty(name))
+            return false;
+
+        if (name.IndexOf("SDF", StringComparison.OrdinalIgnoreCase) >= 0 ||
+            name.IndexOf("Font", StringComparison.OrdinalIgnoreCase) >= 0)
+        {
+            return true;
+        }
+
+        if (currentFilter != FilterMode.Point &&
+            name.IndexOf("Atlas", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            name.IndexOf("Shadow", StringComparison.OrdinalIgnoreCase) < 0 &&
+            name.IndexOf("Light", StringComparison.OrdinalIgnoreCase) < 0 &&
+            name.IndexOf("Cookie", StringComparison.OrdinalIgnoreCase) < 0 &&
+            name.IndexOf("Decal", StringComparison.OrdinalIgnoreCase) < 0)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private void RestoreWorldTextFontAtlasFiltering()
+    {
+        if (_origFontAtlasStates.Count == 0)
+            return;
+
+        foreach (OriginalFontAtlasState state in _origFontAtlasStates.Values)
+        {
+            try
+            {
+                if (state.Texture != null)
+                {
+                    state.Texture.filterMode = state.FilterMode;
+                    state.Texture.anisoLevel = state.AnisoLevel;
+                }
+            }
+            catch
+            {
+                // Ignore destroyed Unity textures on unload
+            }
+        }
+
+        _origFontAtlasStates.Clear();
+    }
+
+    private void PruneDeadFontAtlasRecords()
+    {
+        if (_origFontAtlasStates.Count == 0)
+            return;
+
+        List<int>? dead = null;
+        foreach (var kv in _origFontAtlasStates)
+        {
+            if (kv.Value.Texture == null)
+            {
+                dead ??= new List<int>();
+                dead.Add(kv.Key);
+            }
+        }
+
+        if (dead == null)
+            return;
+
+        foreach (int id in dead)
+            _origFontAtlasStates.Remove(id);
+    }
+
+    private readonly struct OriginalFontAtlasState
+    {
+        public Texture2D Texture { get; }
+        public FilterMode FilterMode { get; }
+        public int AnisoLevel { get; }
+
+        public OriginalFontAtlasState(Texture2D texture, FilterMode filterMode, int anisoLevel)
+        {
+            Texture = texture;
+            FilterMode = filterMode;
+            AnisoLevel = anisoLevel;
+        }
     }
 
     private static void DestroyRt(ref RenderTexture? rt)
@@ -873,8 +1406,12 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
         RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
         RenderPipelineManager.endCameraRendering -= OnEndCameraRendering;
+        Canvas.willRenderCanvases -= OnWillRenderCanvases;
+        SceneManager.sceneLoaded -= OnSceneLoaded;
 
         RestoreCameraOverrides();
+        RestoreGlobalAnisotropicFiltering();
+        RestoreWorldTextFontAtlasFiltering();
         _hudPresenter.Restore();
         _resController.Restore();
 

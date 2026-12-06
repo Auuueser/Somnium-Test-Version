@@ -37,6 +37,7 @@ public enum SomniumFrameFlags : uint
     FgDebugResetIndicator = 1u << 11,
     FgDebugPacing = 1u << 12,
     FgDebugView = 1u << 13,
+    PreferFsr4 = 1u << 14,
 }
 
 /// <summary>

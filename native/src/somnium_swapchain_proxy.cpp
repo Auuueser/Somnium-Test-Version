@@ -1,5 +1,7 @@
 #include "somnium_internal.h"
 
+#include <d3d11_4.h>
+#include <algorithm>
 #include <atomic>
 
 namespace somnium {
@@ -18,10 +20,15 @@ public:
         , inner_(std::move(inner))
         , desc_(desc)
         , allowTearing_(allowTearing)
+        , isSidecarNativeDx11_(runtime && runtime->GetD3D11On12Device() == nullptr)
     {
         InitCopyObjects();
         CreateBridgedBackBuffer(desc_.Width, desc_.Height, desc_.Format);
         runtime_->NotifySwapChainMetrics(desc_.Width, desc_.Height, desc_.Format, desc_.BufferCount, allowTearing_);
+        LogInfo("SomniumSwapChainProxy active (%s mode, %ux%u, fmt=%u, buffers=%u, allowTearing=%d).",
+            isSidecarNativeDx11_ ? "Native DX11 + Sidecar DX12" : "D3D11On12",
+            desc_.Width, desc_.Height, static_cast<unsigned>(desc_.Format),
+            desc_.BufferCount, allowTearing_ ? 1 : 0);
     }
 
     ~SomniumSwapChainProxy()
@@ -139,28 +146,36 @@ public:
         if (runtime_)
             runtime_->FrameGen().OnBeforeResize();
 
-        ReleaseBridgedBackBuffer();
         WaitCopyGpu();
+        ReleaseBridgedBackBuffer();
 
         UINT actualCount = BufferCount ? std::max(BufferCount, 3u) : desc_.BufferCount;
-        UINT actualFlags = SwapChainFlags;
+        UINT actualFlags = SwapChainFlags & ~(DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
         if (allowTearing_)
             actualFlags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
 
-        HRESULT hr = inner_->ResizeBuffers(actualCount, Width, Height, NewFormat, actualFlags);
+        DXGI_FORMAT actualFormat = NewFormat;
+        if (actualFormat == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+            actualFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+        else if (actualFormat == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+            actualFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+
+        HRESULT hr = inner_->ResizeBuffers(actualCount, Width, Height, actualFormat, actualFlags);
         if (FAILED(hr))
         {
-            hr = inner_->ResizeBuffers(BufferCount, Width, Height, NewFormat, SwapChainFlags);
+            hr = inner_->ResizeBuffers(BufferCount, Width, Height, actualFormat,
+                SwapChainFlags & ~(DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING));
         }
 
         if (SUCCEEDED(hr))
         {
             inner_->GetDesc1(&desc_);
+            allowTearing_ = (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
             CreateBridgedBackBuffer(desc_.Width, desc_.Height, desc_.Format);
             if (runtime_)
                 runtime_->NotifySwapChainMetrics(desc_.Width, desc_.Height, desc_.Format, desc_.BufferCount, allowTearing_);
-            LogInfo("SwapChain resized to %ux%u (fmt=%u, buffers=%u).",
-                desc_.Width, desc_.Height, static_cast<unsigned>(desc_.Format), desc_.BufferCount);
+            LogInfo("SwapChain resized to %ux%u (fmt=%u, buffers=%u, tearing=%d).",
+                desc_.Width, desc_.Height, static_cast<unsigned>(desc_.Format), desc_.BufferCount, allowTearing_ ? 1 : 0);
         }
         return hr;
     }
@@ -232,7 +247,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetMatrixTransform(DXGI_MATRIX_3X2_F* pMatrix) override { return inner_->GetMatrixTransform(pMatrix); }
 
     // IDXGISwapChain3
-    UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return 0; } // Unity always renders to our persistent wrapped buffer 0
+    UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return 0; }
     HRESULT STDMETHODCALLTYPE CheckColorSpaceSupport(DXGI_COLOR_SPACE_TYPE ColorSpace, UINT* pColorSpaceSupport) override
     {
         return inner_->CheckColorSpaceSupport(ColorSpace, pColorSpaceSupport);
@@ -256,22 +271,49 @@ public:
 private:
     void InitCopyObjects()
     {
-        ID3D12Device* dev = runtime_ ? runtime_->GetD3D12Device() : nullptr;
-        if (!dev)
+        ID3D12Device* dev12 = runtime_ ? runtime_->GetD3D12Device() : nullptr;
+        if (!dev12)
             return;
+
         for (uint32_t i = 0; i < kCopyRingSize; ++i)
         {
-            dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAllocs_[i]));
+            dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAllocs_[i]));
             copyFenceVals_[i] = 0;
         }
         if (cmdAllocs_[0])
         {
-            dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocs_[0].Get(), nullptr, IID_PPV_ARGS(&cmdList_));
+            dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocs_[0].Get(), nullptr, IID_PPV_ARGS(&cmdList_));
             if (cmdList_)
                 cmdList_->Close();
         }
-        dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
+        dev12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
         fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+
+        if (isSidecarNativeDx11_)
+        {
+            ID3D11Device* dev11 = runtime_->GetRealD3D11Device();
+            ID3D11DeviceContext* ctx11 = runtime_->GetRealD3D11Context();
+            if (dev11 && ctx11 &&
+                SUCCEEDED(dev11->QueryInterface(IID_PPV_ARGS(&dev11_5_))) && dev11_5_ &&
+                SUCCEEDED(ctx11->QueryInterface(IID_PPV_ARGS(&ctx11_4_))) && ctx11_4_)
+            {
+                HRESULT hr = dev12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&bbFence12_));
+                if (SUCCEEDED(hr) && bbFence12_)
+                {
+                    HANDLE hFence = nullptr;
+                    hr = dev12->CreateSharedHandle(bbFence12_.Get(), nullptr, GENERIC_ALL, nullptr, &hFence);
+                    if (SUCCEEDED(hr) && hFence)
+                    {
+                        hr = dev11_5_->OpenSharedFence(hFence, IID_PPV_ARGS(&bbFence11_));
+                        CloseHandle(hFence);
+                    }
+                }
+                if (!bbFence11_ || !bbFence12_)
+                {
+                    LogError("SwapChainProxy: failed to create shared backbuffer GPU fence for Native DX11 sidecar.");
+                }
+            }
+        }
     }
 
     void WaitCopyGpu()
@@ -293,8 +335,87 @@ private:
     bool CreateBridgedBackBuffer(uint32_t width, uint32_t height, DXGI_FORMAT format)
     {
         ID3D12Device* dev12 = runtime_ ? runtime_->GetD3D12Device() : nullptr;
-        ID3D11On12Device* dev11On12 = runtime_ ? runtime_->GetD3D11On12Device() : nullptr;
-        if (!dev12 || !dev11On12 || width == 0 || height == 0)
+        if (!dev12 || width == 0 || height == 0)
+            return false;
+
+        if (isSidecarNativeDx11_)
+        {
+            if (!dev11_5_)
+                return false;
+
+            // Persistent native D3D11 offscreen backbuffer returned by GetBuffer(0).
+            // CRITICAL: Real DXGI SwapChain backbuffers allow Unity HDRP (Linear color space) to create BOTH
+            // R8G8B8A8_UNORM and R8G8B8A8_UNORM_SRGB RTVs! A plain native D3D11 R8G8B8A8_UNORM texture rejects
+            // sRGB RTV creation with E_INVALIDARG (causing a black screen). Using *_TYPELESS fixes sRGB RTVs
+            // while remaining 100% CopyResource-compatible with concrete sharedBackBuffer11_ (R8G8B8A8_UNORM).
+            DXGI_FORMAT unityBbFmt = format;
+            if (format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)
+                unityBbFmt = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+            else if (format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB)
+                unityBbFmt = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+
+            D3D11_TEXTURE2D_DESC bbDesc{};
+            bbDesc.Width = width;
+            bbDesc.Height = height;
+            bbDesc.MipLevels = 1;
+            bbDesc.ArraySize = 1;
+            bbDesc.Format = unityBbFmt;
+            bbDesc.SampleDesc = { 1, 0 };
+            bbDesc.Usage = D3D11_USAGE_DEFAULT;
+            bbDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+            HRESULT hr = dev11_5_->CreateTexture2D(&bbDesc, nullptr, &unityBackBufferD3D11_);
+            if (FAILED(hr) || !unityBackBufferD3D11_)
+            {
+                LogError("SwapChainProxy: CreateTexture2D(unityBackBuffer, %ux%u fmt=%u) failed hr=0x%08X",
+                    width, height, static_cast<unsigned>(unityBbFmt), static_cast<unsigned>(hr));
+                return false;
+            }
+
+            // Double-buffered NT shared backbuffers (concrete UNORM format required by DX12 OpenSharedHandle)
+            D3D11_TEXTURE2D_DESC sharedDesc = bbDesc;
+            sharedDesc.Format = format;
+            sharedDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+
+            for (uint32_t i = 0; i < kSharedBackBufferCount; ++i)
+            {
+                hr = dev11_5_->CreateTexture2D(&sharedDesc, nullptr, &sharedBackBuffer11_[i]);
+                if (FAILED(hr) || !sharedBackBuffer11_[i])
+                {
+                    LogError("SwapChainProxy: CreateTexture2D(sharedBackBuffer[%u]) failed hr=0x%08X", i, static_cast<unsigned>(hr));
+                    ReleaseBridgedBackBuffer();
+                    return false;
+                }
+
+                ComPtr<IDXGIResource1> dxgiRes;
+                HANDLE hShared = nullptr;
+                hr = sharedBackBuffer11_[i].As(&dxgiRes);
+                if (SUCCEEDED(hr) && dxgiRes)
+                    hr = dxgiRes->CreateSharedHandle(nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &hShared);
+                if (FAILED(hr) || !hShared)
+                {
+                    LogError("SwapChainProxy: CreateSharedHandle(sharedBackBuffer[%u]) failed hr=0x%08X", i, static_cast<unsigned>(hr));
+                    ReleaseBridgedBackBuffer();
+                    return false;
+                }
+
+                hr = dev12->OpenSharedHandle(hShared, IID_PPV_ARGS(&sharedBackBuffer12_[i]));
+                CloseHandle(hShared);
+                if (FAILED(hr) || !sharedBackBuffer12_[i])
+                {
+                    LogError("SwapChainProxy: OpenSharedHandle(sharedBackBuffer[%u]) failed hr=0x%08X", i, static_cast<unsigned>(hr));
+                    ReleaseBridgedBackBuffer();
+                    return false;
+                }
+                slotCopyDoneVal_[i] = 0;
+            }
+            activeSlot_ = 0;
+            return true;
+        }
+
+        // Legacy D3D11On12 mode
+        ID3D11On12Device* dev11On12 = runtime_->GetD3D11On12Device();
+        if (!dev11On12)
             return false;
 
         D3D12_HEAP_PROPERTIES heapProps{};
@@ -311,19 +432,12 @@ private:
         resDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         resDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
-        D3D12_CLEAR_VALUE clearVal{};
-        clearVal.Format = format;
-        clearVal.Color[0] = 0.0f;
-        clearVal.Color[1] = 0.0f;
-        clearVal.Color[2] = 0.0f;
-        clearVal.Color[3] = 1.0f;
-
         HRESULT hr = dev12->CreateCommittedResource(
             &heapProps,
             D3D12_HEAP_FLAG_NONE,
             &resDesc,
             D3D12_RESOURCE_STATE_RENDER_TARGET,
-            &clearVal,
+            nullptr,
             IID_PPV_ARGS(&unityBackBufferD3D12_));
         if (FAILED(hr))
         {
@@ -348,7 +462,6 @@ private:
             return false;
         }
 
-        // Leave acquired for Unity D3D11 to render immediately
         ID3D11Resource* res = unityBackBufferD3D11_.Get();
         dev11On12->AcquireWrappedResources(&res, 1);
         isWrappedAcquired_ = true;
@@ -357,6 +470,19 @@ private:
 
     void ReleaseBridgedBackBuffer()
     {
+        if (isSidecarNativeDx11_)
+        {
+            for (uint32_t i = 0; i < kSharedBackBufferCount; ++i)
+            {
+                sharedBackBuffer12_[i].Reset();
+                sharedBackBuffer11_[i].Reset();
+                slotCopyDoneVal_[i] = 0;
+            }
+            unityBackBufferD3D11_.Reset();
+            activeSlot_ = 0;
+            return;
+        }
+
         ID3D11On12Device* dev11On12 = runtime_ ? runtime_->GetD3D11On12Device() : nullptr;
         ID3D11DeviceContext* ctx11 = runtime_ ? runtime_->GetRealD3D11Context() : nullptr;
         if (dev11On12 && unityBackBufferD3D11_ && isWrappedAcquired_)
@@ -381,95 +507,183 @@ private:
         }
 
         ID3D11DeviceContext* ctx11 = runtime_->GetRealD3D11Context();
-        ID3D11On12Device* dev11On12 = runtime_->GetD3D11On12Device();
         ID3D12CommandQueue* queue = runtime_->GetD3D12Queue();
 
-        if (ctx11 && dev11On12 && queue && unityBackBufferD3D11_ && unityBackBufferD3D12_ && cmdAllocs_[0] && cmdList_)
+        if (isSidecarNativeDx11_)
         {
-            // Release Unity's wrapped backbuffer -> transitions unityBackBufferD3D12_ to COPY_SOURCE
-            if (isWrappedAcquired_)
+            if (ctx11 && ctx11_4_ && queue && unityBackBufferD3D11_ &&
+                sharedBackBuffer11_[0] && sharedBackBuffer12_[0] &&
+                bbFence11_ && bbFence12_ && cmdAllocs_[0] && cmdList_)
             {
-                ID3D11Resource* res = unityBackBufferD3D11_.Get();
-                dev11On12->ReleaseWrappedResources(&res, 1);
-                isWrappedAcquired_ = false;
-            }
-            ctx11->Flush();
+                const uint32_t bbSlot = activeSlot_;
+                activeSlot_ = (activeSlot_ + 1) % kSharedBackBufferCount;
 
-            const uint32_t slot = copySlot_;
-            copySlot_ = (copySlot_ + 1) % kCopyRingSize;
-            if (copyFenceVals_[slot] > 0 && fence_ && fence_->GetCompletedValue() < copyFenceVals_[slot])
+                // GPU-side wait so DX11 never overwrites sharedBackBuffer11_[bbSlot] while DX12 is still copying from it
+                if (slotCopyDoneVal_[bbSlot] > 0)
+                {
+                    ctx11_4_->Wait(bbFence11_.Get(), slotCopyDoneVal_[bbSlot]);
+                }
+
+                // 1. Native DX11 copies Unity's finished backbuffer (World + UI) into sharedBackBuffer11_[bbSlot]
+                ctx11->CopyResource(sharedBackBuffer11_[bbSlot].Get(), unityBackBufferD3D11_.Get());
+                const uint64_t bbReadyVal = ++bbFenceVal_;
+                ctx11_4_->Signal(bbFence11_.Get(), bbReadyVal);
+                ctx11->Flush();
+
+                // 2. Sidecar DX12 waits for DX11 copy, then copies sharedBackBuffer12_[bbSlot] -> FG SwapChain backbuffer
+                queue->Wait(bbFence12_.Get(), bbReadyVal);
+
+                const uint32_t cmdSlot = copySlot_;
+                copySlot_ = (copySlot_ + 1) % kCopyRingSize;
+                if (copyFenceVals_[cmdSlot] > 0 && fence_ && fence_->GetCompletedValue() < copyFenceVals_[cmdSlot])
+                {
+                    fence_->SetEventOnCompletion(copyFenceVals_[cmdSlot], fenceEvent_);
+                    WaitForSingleObject(fenceEvent_, 2000);
+                }
+
+                UINT bbIdx = inner_->GetCurrentBackBufferIndex();
+                ComPtr<ID3D12Resource> scBackBuffer;
+                if (SUCCEEDED(inner_->GetBuffer(bbIdx, IID_PPV_ARGS(&scBackBuffer))) && scBackBuffer)
+                {
+                    cmdAllocs_[cmdSlot]->Reset();
+                    cmdList_->Reset(cmdAllocs_[cmdSlot].Get(), nullptr);
+
+                    D3D12_RESOURCE_BARRIER preBarriers[2]{};
+                    preBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    preBarriers[0].Transition.pResource = sharedBackBuffer12_[bbSlot].Get();
+                    preBarriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                    preBarriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    preBarriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+                    preBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    preBarriers[1].Transition.pResource = scBackBuffer.Get();
+                    preBarriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                    preBarriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                    preBarriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    cmdList_->ResourceBarrier(2, preBarriers);
+
+                    cmdList_->CopyResource(scBackBuffer.Get(), sharedBackBuffer12_[bbSlot].Get());
+
+                    D3D12_RESOURCE_BARRIER postBarriers[2]{};
+                    postBarriers[0] = preBarriers[0];
+                    std::swap(postBarriers[0].Transition.StateBefore, postBarriers[0].Transition.StateAfter);
+                    postBarriers[1] = preBarriers[1];
+                    std::swap(postBarriers[1].Transition.StateBefore, postBarriers[1].Transition.StateAfter);
+                    cmdList_->ResourceBarrier(2, postBarriers);
+
+                    cmdList_->Close();
+                    ID3D12CommandList* lists[] = { cmdList_.Get() };
+                    queue->ExecuteCommandLists(1, lists);
+                }
+
+                const uint64_t copyDoneVal = ++bbFenceVal_;
+                if (SUCCEEDED(queue->Signal(bbFence12_.Get(), copyDoneVal)))
+                {
+                    slotCopyDoneVal_[bbSlot] = copyDoneVal;
+                }
+
+                const uint64_t sigVal = ++fenceValue_;
+                if (fence_ && SUCCEEDED(queue->Signal(fence_.Get(), sigVal)))
+                {
+                    copyFenceVals_[cmdSlot] = sigVal;
+                    if (runtime_->IsSyncGpuForced() && fence_->GetCompletedValue() < sigVal)
+                    {
+                        fence_->SetEventOnCompletion(sigVal, fenceEvent_);
+                        WaitForSingleObject(fenceEvent_, 2000);
+                    }
+                }
+            }
+        }
+        else
+        {
+            // Legacy D3D11On12 mode
+            ID3D11On12Device* dev11On12 = runtime_->GetD3D11On12Device();
+            if (ctx11 && dev11On12 && queue && unityBackBufferD3D11_ && unityBackBufferD3D12_ && cmdAllocs_[0] && cmdList_)
             {
-                fence_->SetEventOnCompletion(copyFenceVals_[slot], fenceEvent_);
-                WaitForSingleObject(fenceEvent_, 2000);
+                if (isWrappedAcquired_)
+                {
+                    ID3D11Resource* res = unityBackBufferD3D11_.Get();
+                    dev11On12->ReleaseWrappedResources(&res, 1);
+                    isWrappedAcquired_ = false;
+                }
+                ctx11->Flush();
+
+                const uint32_t slot = copySlot_;
+                copySlot_ = (copySlot_ + 1) % kCopyRingSize;
+                if (copyFenceVals_[slot] > 0 && fence_ && fence_->GetCompletedValue() < copyFenceVals_[slot])
+                {
+                    fence_->SetEventOnCompletion(copyFenceVals_[slot], fenceEvent_);
+                    WaitForSingleObject(fenceEvent_, 2000);
+                }
+
+                UINT bbIdx = inner_->GetCurrentBackBufferIndex();
+                ComPtr<ID3D12Resource> scBackBuffer;
+                if (SUCCEEDED(inner_->GetBuffer(bbIdx, IID_PPV_ARGS(&scBackBuffer))) && scBackBuffer)
+                {
+                    cmdAllocs_[slot]->Reset();
+                    cmdList_->Reset(cmdAllocs_[slot].Get(), nullptr);
+
+                    D3D12_RESOURCE_BARRIER preBarrier{};
+                    preBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    preBarrier.Transition.pResource = scBackBuffer.Get();
+                    preBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+                    preBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                    preBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    cmdList_->ResourceBarrier(1, &preBarrier);
+
+                    cmdList_->CopyResource(scBackBuffer.Get(), unityBackBufferD3D12_.Get());
+
+                    D3D12_RESOURCE_BARRIER postBarriers[2]{};
+                    postBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    postBarriers[0].Transition.pResource = scBackBuffer.Get();
+                    postBarriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                    postBarriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+                    postBarriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+                    postBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    postBarriers[1].Transition.pResource = unityBackBufferD3D12_.Get();
+                    postBarriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    postBarriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    postBarriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    cmdList_->ResourceBarrier(2, postBarriers);
+
+                    cmdList_->Close();
+                    ID3D12CommandList* lists[] = { cmdList_.Get() };
+                    queue->ExecuteCommandLists(1, lists);
+                }
+                else
+                {
+                    cmdAllocs_[slot]->Reset();
+                    cmdList_->Reset(cmdAllocs_[slot].Get(), nullptr);
+                    D3D12_RESOURCE_BARRIER restoreBarrier{};
+                    restoreBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    restoreBarrier.Transition.pResource = unityBackBufferD3D12_.Get();
+                    restoreBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    restoreBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    restoreBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    cmdList_->ResourceBarrier(1, &restoreBarrier);
+                    cmdList_->Close();
+                    ID3D12CommandList* lists[] = { cmdList_.Get() };
+                    queue->ExecuteCommandLists(1, lists);
+                }
+
+                const uint64_t sigVal = ++fenceValue_;
+                if (fence_ && SUCCEEDED(queue->Signal(fence_.Get(), sigVal)))
+                {
+                    copyFenceVals_[slot] = sigVal;
+                    if (runtime_->IsSyncGpuForced() && fence_->GetCompletedValue() < sigVal)
+                    {
+                        fence_->SetEventOnCompletion(sigVal, fenceEvent_);
+                        WaitForSingleObject(fenceEvent_, 2000);
+                    }
+                }
             }
-
-            // Copy Unity's finished backbuffer (World + HUD) into the active DX12/FG SwapChain backbuffer
-            UINT bbIdx = inner_->GetCurrentBackBufferIndex();
-            ComPtr<ID3D12Resource> scBackBuffer;
-            if (SUCCEEDED(inner_->GetBuffer(bbIdx, IID_PPV_ARGS(&scBackBuffer))) && scBackBuffer)
-            {
-                cmdAllocs_[slot]->Reset();
-                cmdList_->Reset(cmdAllocs_[slot].Get(), nullptr);
-
-                D3D12_RESOURCE_BARRIER preBarrier{};
-                preBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                preBarrier.Transition.pResource = scBackBuffer.Get();
-                preBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-                preBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                preBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                cmdList_->ResourceBarrier(1, &preBarrier);
-
-                cmdList_->CopyResource(scBackBuffer.Get(), unityBackBufferD3D12_.Get());
-
-                // Transition swapchain backbuffer back to PRESENT, AND transition unityBackBufferD3D12_
-                // from COPY_SOURCE back to RENDER_TARGET so D3D11On12 AcquireWrappedResources(InState=RENDER_TARGET)
-                // receives the exact required state (prevents AMD DCC 8x8 tile corruption & DWM desktop artifacts!).
-                D3D12_RESOURCE_BARRIER postBarriers[2]{};
-                postBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                postBarriers[0].Transition.pResource = scBackBuffer.Get();
-                postBarriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                postBarriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-                postBarriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-
-                postBarriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                postBarriers[1].Transition.pResource = unityBackBufferD3D12_.Get();
-                postBarriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                postBarriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                postBarriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                cmdList_->ResourceBarrier(2, postBarriers);
-
-                cmdList_->Close();
-                ID3D12CommandList* lists[] = { cmdList_.Get() };
-                queue->ExecuteCommandLists(1, lists);
-            }
-            else
-            {
-                cmdAllocs_[slot]->Reset();
-                cmdList_->Reset(cmdAllocs_[slot].Get(), nullptr);
-                D3D12_RESOURCE_BARRIER restoreBarrier{};
-                restoreBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                restoreBarrier.Transition.pResource = unityBackBufferD3D12_.Get();
-                restoreBarrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                restoreBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-                restoreBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                cmdList_->ResourceBarrier(1, &restoreBarrier);
-                cmdList_->Close();
-                ID3D12CommandList* lists[] = { cmdList_.Get() };
-                queue->ExecuteCommandLists(1, lists);
-            }
-
-            const uint64_t sigVal = ++fenceValue_;
-            if (fence_ && SUCCEEDED(queue->Signal(fence_.Get(), sigVal)))
-                copyFenceVals_[slot] = sigVal;
         }
 
-        // Configure FSR 3 Frame Generation for this Present
+        // Configure FSR 3 Frame Generation for this Present (presentCallback=nullptr; Anti-Lag 2 DX11 runs cleanly on Native DX11)
         runtime_->FrameGen().ConfigureForPresent(inner_.Get(), desc_.Width, desc_.Height, desc_.Format);
 
-        // AMD Anti-Lag 2: mark end of real frame rendering right before Present
-        runtime_->AntiLag2().MarkEndOfFrameRendering();
-
-        UINT presentFlags = flags;
+        UINT presentFlags = flags & ~DXGI_PRESENT_ALLOW_TEARING;
         if (allowTearing_ && syncInterval == 0)
         {
             BOOL isFullscreen = FALSE;
@@ -482,14 +696,23 @@ private:
             ? inner_->Present1(syncInterval, presentFlags, presentParams)
             : inner_->Present(syncInterval, presentFlags);
 
+        if (FAILED(hr))
+        {
+            LogError("SwapChainProxy::Present failed hr=0x%08X (sync=%u flags=0x%X)",
+                static_cast<unsigned>(hr), syncInterval, presentFlags);
+        }
+        runtime_->DrainD3D12InfoQueue("Present");
         runtime_->RecordPresentFps();
 
-        // Re-acquire wrapped backbuffer -> transitions unityBackBufferD3D12_ back to RENDER_TARGET
-        if (dev11On12 && unityBackBufferD3D11_ && !isWrappedAcquired_)
+        if (!isSidecarNativeDx11_)
         {
-            ID3D11Resource* res = unityBackBufferD3D11_.Get();
-            dev11On12->AcquireWrappedResources(&res, 1);
-            isWrappedAcquired_ = true;
+            ID3D11On12Device* dev11On12 = runtime_->GetD3D11On12Device();
+            if (dev11On12 && unityBackBufferD3D11_ && !isWrappedAcquired_)
+            {
+                ID3D11Resource* res = unityBackBufferD3D11_.Get();
+                dev11On12->AcquireWrappedResources(&res, 1);
+                isWrappedAcquired_ = true;
+            }
         }
 
         return hr;
@@ -501,9 +724,23 @@ private:
     ComPtr<IDXGISwapChain4> inner_;
     DXGI_SWAP_CHAIN_DESC1 desc_{};
     bool allowTearing_ = false;
+    bool isSidecarNativeDx11_ = false;
 
-    ComPtr<ID3D12Resource> unityBackBufferD3D12_;
+    // Native DX11 + Sidecar DX12 double-buffered shared backbuffers & fence
+    static constexpr uint32_t kSharedBackBufferCount = 2;
+    ComPtr<ID3D11Device5> dev11_5_;
+    ComPtr<ID3D11DeviceContext4> ctx11_4_;
+    ComPtr<ID3D11Texture2D> sharedBackBuffer11_[kSharedBackBufferCount];
+    ComPtr<ID3D12Resource> sharedBackBuffer12_[kSharedBackBufferCount];
+    ComPtr<ID3D12Fence> bbFence12_;
+    ComPtr<ID3D11Fence> bbFence11_;
+    uint64_t bbFenceVal_ = 0;
+    uint64_t slotCopyDoneVal_[kSharedBackBufferCount]{};
+    uint32_t activeSlot_ = 0;
+
+    // Persistent Unity D3D11 backbuffer (shared between both modes) + legacy D3D11On12 backing resource
     ComPtr<ID3D11Texture2D> unityBackBufferD3D11_;
+    ComPtr<ID3D12Resource> unityBackBufferD3D12_;
     bool isWrappedAcquired_ = false;
 
     static constexpr uint32_t kCopyRingSize = 3;

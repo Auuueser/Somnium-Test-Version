@@ -6,13 +6,15 @@ public sealed class SomniumSettings
 {
     public bool Enabled { get; set; } = true;
 
-    // Super Resolution (FSR 3.1.x)
+    // Super Resolution (FSR 3.1.6 / experimental FSR 4.1.2 ML)
     public bool SuperResolutionEnabled { get; set; } = true;
+    public FsrProviderMode FsrProvider { get; set; } = FsrProviderMode.Fsr3;
     public UpscaleQualityMode QualityMode { get; set; } = UpscaleQualityMode.Quality;
     public float CustomScaleRatio { get; set; } = 1.5f;
     public bool SharpnessEnabled { get; set; } = true;
-    public float Sharpness { get; set; } = 0.5f;
-    public bool AutoReactiveMaskEnabled { get; set; } = true;
+    public float Sharpness { get; set; } = 0.15f;
+    public bool AutoReactiveMaskEnabled { get; set; } = false;
+    public bool WorldTextFilteringEnabled { get; set; } = true;
 
     // Resolution ownership
     public ResolutionControlMode ResolutionControl { get; set; } = ResolutionControlMode.SomniumOwned;

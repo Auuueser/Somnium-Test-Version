@@ -30,11 +30,7 @@ internal static class LethalConfigBridge
     {
         try
         {
-            LethalConfigManager.SetModDescription(
-                SomniumLocalization.Pick(
-                    cfg.UseChinese,
-                    "为《致命公司》引入 AMD FSR 3.1.x 超分辨率、FSR 3 帧生成（HUD-Less 防重影）与 AMD Anti-Lag 2 低延迟技术。",
-                    "Brings AMD FSR 3.1.x Super Resolution, FSR 3 Frame Generation (HUD-Less), and AMD Anti-Lag 2 low-latency tech to Lethal Company."));
+            LethalConfigManager.SetModDescription(SomniumLocalization.ModDescription(cfg.UseChinese));
 
             // General
             LethalConfigManager.AddConfigItem(new BoolCheckBoxConfigItem(cfg.Enabled, false));
@@ -45,11 +41,13 @@ internal static class LethalConfigBridge
 
             // Super Resolution
             LethalConfigManager.AddConfigItem(new BoolCheckBoxConfigItem(cfg.SuperResolutionEnabled, false));
+            LethalConfigManager.AddConfigItem(new EnumDropDownConfigItem<FsrProviderMode>(cfg.FsrProvider, false));
             LethalConfigManager.AddConfigItem(new EnumDropDownConfigItem<UpscaleQualityMode>(cfg.QualityMode, false));
             LethalConfigManager.AddConfigItem(new FloatStepSliderConfigItem(cfg.CustomScaleRatio, new FloatStepSliderOptions { Min = 1.0f, Max = 3.0f, Step = 0.05f, RequiresRestart = false }));
             LethalConfigManager.AddConfigItem(new BoolCheckBoxConfigItem(cfg.SharpnessEnabled, false));
             LethalConfigManager.AddConfigItem(new FloatStepSliderConfigItem(cfg.Sharpness, new FloatStepSliderOptions { Min = 0.0f, Max = 1.0f, Step = 0.05f, RequiresRestart = false }));
             LethalConfigManager.AddConfigItem(new BoolCheckBoxConfigItem(cfg.AutoReactiveMask, false));
+            LethalConfigManager.AddConfigItem(new BoolCheckBoxConfigItem(cfg.WorldTextFiltering, false));
 
             // Frame Generation
             LethalConfigManager.AddConfigItem(new BoolCheckBoxConfigItem(cfg.FrameGenerationEnabled, false));

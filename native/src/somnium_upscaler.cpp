@@ -86,6 +86,45 @@ uint32_t ResolveFfxFormatForDepth(DXGI_FORMAT fmt)
     }
 }
 
+DXGI_FORMAT ResolveConcreteDxgiFormatForCopy(DXGI_FORMAT fmt)
+{
+    switch (fmt)
+    {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    default:
+        return fmt;
+    }
+}
+
+FfxApiResource MakeColorFfxResource(ID3D12Resource* r, uint32_t state, uint32_t extraUsage)
+{
+    FfxApiResource res = ffxApiGetResourceDX12(r, state, extraUsage);
+    if (r)
+    {
+        D3D12_RESOURCE_DESC d = r->GetDesc();
+        res.description.format = ResolveFfxFormatForColor(d.Format);
+    }
+    return res;
+}
+
+FfxApiResource MakeDepthFfxResource(ID3D12Resource* r, uint32_t state)
+{
+    FfxApiResource res = ffxApiGetResourceDX12(r, state, 0);
+    if (r)
+    {
+        D3D12_RESOURCE_DESC d = r->GetDesc();
+        res.description.format = ResolveFfxFormatForDepth(d.Format);
+    }
+    return res;
+}
+
 HRESULT UnwrapD3D11ResourceToD3D12(
     ID3D11On12Device* d3d11On12,
     ID3D11Resource* d3d11Res,
@@ -109,36 +148,17 @@ bool FsrUpscalerEngine::Initialize(ID3D12Device* device, ID3D12CommandQueue* que
     device_ = device;
     queue_ = queue;
     ffx_ = ffx;
-    return EnsureCommandObjects();
+    return EnsureFence();
 }
 
-bool FsrUpscalerEngine::EnsureCommandObjects()
+bool FsrUpscalerEngine::EnsureFence()
 {
     if (!device_ || !queue_)
         return false;
-    if (cmdAllocators_[0] && cmdList_ && fence_ && fenceEvent_)
+    if (fence_ && fenceEvent_)
         return true;
 
-    for (uint32_t i = 0; i < kFrameRingSize; ++i)
-    {
-        HRESULT hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAllocators_[i]));
-        if (FAILED(hr))
-        {
-            LogError("FsrUpscaler: CreateCommandAllocator[%u] failed hr=0x%08X", i, static_cast<unsigned>(hr));
-            return false;
-        }
-        slotFenceValues_[i] = 0;
-    }
-
-    HRESULT hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocators_[0].Get(), nullptr, IID_PPV_ARGS(&cmdList_));
-    if (FAILED(hr))
-    {
-        LogError("FsrUpscaler: CreateCommandList failed hr=0x%08X", static_cast<unsigned>(hr));
-        return false;
-    }
-    cmdList_->Close();
-
-    hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
+    HRESULT hr = device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
     if (FAILED(hr))
     {
         LogError("FsrUpscaler: CreateFence failed hr=0x%08X", static_cast<unsigned>(hr));
@@ -179,12 +199,6 @@ void FsrUpscalerEngine::Shutdown()
     reactiveMask_.Reset();
     reactiveW_ = reactiveH_ = 0;
 
-    cmdList_.Reset();
-    for (uint32_t i = 0; i < kFrameRingSize; ++i)
-    {
-        cmdAllocators_[i].Reset();
-        slotFenceValues_[i] = 0;
-    }
     fence_.Reset();
     if (fenceEvent_)
     {
@@ -192,9 +206,10 @@ void FsrUpscalerEngine::Shutdown()
         fenceEvent_ = nullptr;
     }
     ctxMaxRenderW_ = ctxMaxRenderH_ = ctxMaxOutW_ = ctxMaxOutH_ = ctxFlags_ = 0;
+    ctxPreferFsr4_ = false;
 }
 
-bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, uint32_t maxOutW, uint32_t maxOutH, uint32_t flags)
+bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, uint32_t maxOutW, uint32_t maxOutH, uint32_t flags, bool preferFsr4)
 {
     if (!device_ || !ffx_ || !ffx_->IsReady())
         return false;
@@ -204,7 +219,8 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
         ctxMaxRenderH_ >= maxRenderH &&
         ctxMaxOutW_ == maxOutW &&
         ctxMaxOutH_ == maxOutH &&
-        ctxFlags_ == flags)
+        ctxFlags_ == flags &&
+        ctxPreferFsr4_ == preferFsr4)
     {
         return true;
     }
@@ -219,12 +235,18 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
     // Always size context up to display resolution with DYNAMIC_RESOLUTION so quality/ESC transitions never tear down the context
     const uint32_t allocMaxRenderW = std::max(maxRenderW, maxOutW);
     const uint32_t allocMaxRenderH = std::max(maxRenderH, maxOutH);
-    const uint32_t effectiveFlags = flags | FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+    uint32_t effectiveFlags = flags | FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+    if (SomniumRuntime::Instance().IsD3D12DebugEnabled())
+        effectiveFlags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
 
-    // Enumerate available upscaler providers and pin the latest FSR 3.1.x provider
-    // (avoids running RDNA4-only FSR 4.x ML FP8 shaders on RDNA3 / non-RDNA4 GPUs, which causes black 8x8 tile corruption & TDR!)
+    // Enumerate available upscaler providers.
+    // Pin latest FSR 3.1.x by default; allow opting into AMD's newest ML provider (e.g. FSR 4.1.2 in SDK 2.4.0+,
+    // verified working on RDNA3 RX 7900 XTX via Dx11Sidecar) via SOMNIUM_FRAME_PREFER_FSR4 or SOMNIUM_PREFER_FSR4=1.
+
     uint64_t selectedVersionId = 0;
     const char* selectedVersionName = nullptr;
+    uint64_t fsr3FallbackId = 0;
+    const char* fsr3FallbackName = nullptr;
     if (ffx_->query)
     {
         uint64_t count = 0;
@@ -242,7 +264,8 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
             qList.versionNames = names;
             if (ffx_->query(nullptr, &qList.header) == FFX_API_RETURN_OK)
             {
-                uint32_t bestMinor = 0, bestPatch = 0;
+                uint32_t bestMaj = 0, bestMin = 0, bestPat = 0;
+                uint32_t best3Min = 0, best3Pat = 0;
                 for (uint64_t i = 0; i < count; ++i)
                 {
                     LogInfo("  Available FSR Upscaler provider[%llu]: '%s' (id=0x%llX)",
@@ -251,13 +274,28 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
                         static_cast<unsigned long long>(ids[i]));
                     uint32_t maj = 0, min = 0, pat = 0;
                     ParseSemVer(names[i], maj, min, pat);
-                    if (maj == 3 && (selectedVersionId == 0 || min > bestMinor || (min == bestMinor && pat >= bestPatch)))
+                    if (maj == 3 && (fsr3FallbackId == 0 || min > best3Min || (min == best3Min && pat >= best3Pat)))
                     {
-                        bestMinor = min;
-                        bestPatch = pat;
+                        best3Min = min;
+                        best3Pat = pat;
+                        fsr3FallbackId = ids[i];
+                        fsr3FallbackName = names[i];
+                    }
+                    if (preferFsr4 && (selectedVersionId == 0 || maj > bestMaj ||
+                        (maj == bestMaj && min > bestMin) ||
+                        (maj == bestMaj && min == bestMin && pat >= bestPat)))
+                    {
+                        bestMaj = maj;
+                        bestMin = min;
+                        bestPat = pat;
                         selectedVersionId = ids[i];
                         selectedVersionName = names[i];
                     }
+                }
+                if (!preferFsr4 && fsr3FallbackId != 0)
+                {
+                    selectedVersionId = fsr3FallbackId;
+                    selectedVersionName = fsr3FallbackName;
                 }
             }
         }
@@ -274,25 +312,39 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
     backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
     backendDesc.device = device_;
 
+    ffxCreateContextDescUpscaleVersion verDesc{};
+    verDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;
+    verDesc.version = FFX_UPSCALER_VERSION;
+
     ffxOverrideVersion overrideDesc{};
     overrideDesc.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
     overrideDesc.versionId = selectedVersionId;
 
     upscaleDesc.header.pNext = &backendDesc.header;
+    backendDesc.header.pNext = &verDesc.header;
     if (selectedVersionId != 0)
     {
-        backendDesc.header.pNext = &overrideDesc.header;
+        verDesc.header.pNext = &overrideDesc.header;
         overrideDesc.header.pNext = nullptr;
-        LogInfo("Pinning FSR Upscaler to FSR 3.x provider '%s' (id=0x%llX).",
-            selectedVersionName ? selectedVersionName : "3.x",
+        LogInfo("Selecting FSR Upscaler provider '%s' (id=0x%llX).",
+            selectedVersionName ? selectedVersionName : "auto",
             static_cast<unsigned long long>(selectedVersionId));
     }
     else
     {
-        backendDesc.header.pNext = nullptr;
+        verDesc.header.pNext = nullptr;
     }
 
     ffxReturnCode_t rc = ffx_->createContext(&context_, &upscaleDesc.header, nullptr);
+    if (rc != FFX_API_RETURN_OK && fsr3FallbackId != 0 && fsr3FallbackId != selectedVersionId)
+    {
+        LogWarn("FsrUpscaler: provider '%s' failed (rc=%u), falling back to FSR 3.x '%s'.",
+            selectedVersionName ? selectedVersionName : "auto", rc,
+            fsr3FallbackName ? fsr3FallbackName : "3.x");
+        overrideDesc.versionId = fsr3FallbackId;
+        verDesc.header.pNext = &overrideDesc.header;
+        rc = ffx_->createContext(&context_, &upscaleDesc.header, nullptr);
+    }
     if (rc != FFX_API_RETURN_OK && selectedVersionId != 0)
     {
         backendDesc.header.pNext = nullptr;
@@ -312,6 +364,7 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
     ctxMaxOutW_ = maxOutW;
     ctxMaxOutH_ = maxOutH;
     ctxFlags_ = flags;
+    ctxPreferFsr4_ = preferFsr4;
 
     ffxQueryGetProviderVersion verQuery{};
     verQuery.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
@@ -335,7 +388,14 @@ bool FsrUpscalerEngine::EnsureReactiveMask(uint32_t width, uint32_t height)
     if (reactiveMask_ && reactiveW_ == width && reactiveH_ == height)
         return true;
 
-    reactiveMask_.Reset();
+    // Drain GPU before freeing an in-flight reactive mask texture (prevents use-after-free on quality/res changes)
+    if (reactiveMask_)
+    {
+        WaitForGpuIdle();
+        reactiveMask_.Reset();
+        reactiveW_ = reactiveH_ = 0;
+    }
+
     D3D12_HEAP_PROPERTIES heapProps{};
     heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
 
@@ -354,7 +414,7 @@ bool FsrUpscalerEngine::EnsureReactiveMask(uint32_t width, uint32_t height)
         &heapProps,
         D3D12_HEAP_FLAG_NONE,
         &desc,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON,
         nullptr,
         IID_PPV_ARGS(&reactiveMask_));
 
@@ -399,19 +459,10 @@ bool FsrUpscalerEngine::GetJitterOffset(int32_t index, int32_t phaseCount, float
     return ffx_->query(&context_, &desc.header) == FFX_API_RETURN_OK;
 }
 
-bool FsrUpscalerEngine::Dispatch(
-    ID3D11DeviceContext* d3d11Ctx,
-    ID3D11On12Device* d3d11On12,
-    const SomniumFrameSubmission& sub,
-    float& outGpuMs)
+bool FsrUpscalerEngine::PrepareForDispatch(const SomniumFrameSubmission& sub, bool wantAutoReactive)
 {
-    outGpuMs = 0.0f;
     std::lock_guard<std::mutex> lock(mutex_);
-
-    if (!d3d11Ctx || !d3d11On12 || !device_ || !queue_ || !ffx_ || !ffx_->IsReady())
-        return false;
-
-    if (!sub.colorInputTexture || !sub.depthInputTexture || !sub.motionVectorTexture || !sub.upscaleOutputTexture)
+    if (!device_ || !queue_ || !ffx_ || !ffx_->IsReady())
         return false;
 
     uint32_t createFlags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
@@ -422,106 +473,114 @@ bool FsrUpscalerEngine::Dispatch(
     if (sub.flags & SOMNIUM_FRAME_MV_JITTERED)
         createFlags |= FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
 
-    if (!EnsureCommandObjects())
+    wchar_t preferFsr4Env[8]{};
+    const bool envPreferFsr4 = (GetEnvironmentVariableW(L"SOMNIUM_PREFER_FSR4", preferFsr4Env, 8) > 0 && preferFsr4Env[0] == L'1');
+    const bool preferFsr4 = envPreferFsr4 || ((sub.flags & SOMNIUM_FRAME_PREFER_FSR4) != 0);
+
+    if (!EnsureFence())
         return false;
-    if (!EnsureContext(sub.renderWidth, sub.renderHeight, sub.outputWidth, sub.outputHeight, createFlags))
+    if (!EnsureContext(sub.renderWidth, sub.renderHeight, sub.outputWidth, sub.outputHeight, createFlags, preferFsr4))
         return false;
 
-    // Flush D3D11 commands so Unity's HDRP writes into color/depth/MV are visible on D3D12
-    d3d11Ctx->Flush();
-
-    ComPtr<ID3D12Resource> colorRes, depthRes, mvRes, outputRes, opaqueRes;
-    if (FAILED(UnwrapD3D11ResourceToD3D12(d3d11On12, static_cast<ID3D11Resource*>(sub.colorInputTexture), colorRes)) ||
-        FAILED(UnwrapD3D11ResourceToD3D12(d3d11On12, static_cast<ID3D11Resource*>(sub.depthInputTexture), depthRes)) ||
-        FAILED(UnwrapD3D11ResourceToD3D12(d3d11On12, static_cast<ID3D11Resource*>(sub.motionVectorTexture), mvRes)) ||
-        FAILED(UnwrapD3D11ResourceToD3D12(d3d11On12, static_cast<ID3D11Resource*>(sub.upscaleOutputTexture), outputRes)))
+    if (wantAutoReactive)
     {
-        LogError("FsrUpscaler: failed to unwrap one or more Unity D3D11 textures to D3D12.");
+        EnsureReactiveMask(sub.renderWidth, sub.renderHeight);
+    }
+    return true;
+}
+
+bool FsrUpscalerEngine::RecordDispatch(
+    ID3D12GraphicsCommandList* cmdList,
+    const SomniumFrameSubmission& sub,
+    ID3D12Resource* colorRes,
+    ID3D12Resource* depthRes,
+    ID3D12Resource* mvRes,
+    ID3D12Resource* outputRes,
+    ID3D12Resource* opaqueRes)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!cmdList || !context_ || !ffx_ || !ffx_->dispatch)
         return false;
-    }
+    if (!colorRes || !depthRes || !mvRes || !outputRes)
+        return false;
 
-    bool useAutoReactive = (sub.flags & SOMNIUM_FRAME_ENABLE_AUTO_REACTIVE) && sub.opaqueOnlyTexture != nullptr;
-    if (useAutoReactive)
-    {
-        if (FAILED(UnwrapD3D11ResourceToD3D12(d3d11On12, static_cast<ID3D11Resource*>(sub.opaqueOnlyTexture), opaqueRes)) ||
-            !EnsureReactiveMask(sub.renderWidth, sub.renderHeight))
-        {
-            useAutoReactive = false;
-        }
-    }
-
-    LARGE_INTEGER t0{}, t1{}, freq{};
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&t0);
-
-    // Wait ONLY if this ring slot from 3 frames ago is still executing on the GPU (no per-frame CPU stall!)
-    const uint32_t slot = ringSlot_;
-    ringSlot_ = (ringSlot_ + 1) % kFrameRingSize;
-    if (slotFenceValues_[slot] > 0 && fence_->GetCompletedValue() < slotFenceValues_[slot])
-    {
-        fence_->SetEventOnCompletion(slotFenceValues_[slot], fenceEvent_);
-        WaitForSingleObject(fenceEvent_, 2000);
-    }
-
-    cmdAllocators_[slot]->Reset();
-    cmdList_->Reset(cmdAllocators_[slot].Get(), nullptr);
-
-    // Build FfxApiResource wrappers with typeless-safe formats
-    auto makeColorResource = [](ID3D12Resource* r, uint32_t state, uint32_t extraUsage = 0) {
-        FfxApiResource res = ffxApiGetResourceDX12(r, state, extraUsage);
-        if (r)
-        {
-            D3D12_RESOURCE_DESC d = r->GetDesc();
-            res.description.format = ResolveFfxFormatForColor(d.Format);
-        }
-        return res;
-    };
-    auto makeDepthResource = [](ID3D12Resource* r, uint32_t state) {
-        FfxApiResource res = ffxApiGetResourceDX12(r, state, 0);
-        if (r)
-        {
-            D3D12_RESOURCE_DESC d = r->GetDesc();
-            res.description.format = ResolveFfxFormatForDepth(d.Format);
-        }
-        return res;
-    };
-
-    FfxApiResource colorFfx = makeColorResource(colorRes.Get(), FFX_API_RESOURCE_STATE_COMMON);
-    FfxApiResource depthFfx = makeDepthResource(depthRes.Get(), FFX_API_RESOURCE_STATE_COMMON);
-    FfxApiResource mvFfx = makeColorResource(mvRes.Get(), FFX_API_RESOURCE_STATE_COMMON);
-    FfxApiResource outputFfx = makeColorResource(outputRes.Get(), FFX_API_RESOURCE_STATE_COMMON, FFX_API_RESOURCE_USAGE_UAV);
+    // Caller has explicitly transitioned inputs to NON_PIXEL_SHADER_RESOURCE and output to UNORDERED_ACCESS
+    // (matching proven LCFSR RX 7900 XTX barrier contract).
+    FfxApiResource colorFfx = MakeColorFfxResource(colorRes, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    FfxApiResource depthFfx = MakeDepthFfxResource(depthRes, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    FfxApiResource mvFfx = MakeColorFfxResource(mvRes, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+    FfxApiResource outputFfx = MakeColorFfxResource(outputRes, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
 
     FfxApiResource reactiveFfx{};
-    if (useAutoReactive && opaqueRes && reactiveMask_)
+    bool reactiveTransitionedToRead = false;
+    const bool useAutoReactive =
+        ((sub.flags & SOMNIUM_FRAME_ENABLE_AUTO_REACTIVE) != 0) &&
+        opaqueRes != nullptr &&
+        reactiveMask_ != nullptr &&
+        reactiveW_ == sub.renderWidth &&
+        reactiveH_ == sub.renderHeight;
+
+    if (useAutoReactive)
     {
-        FfxApiResource opaqueFfx = makeColorResource(opaqueRes.Get(), FFX_API_RESOURCE_STATE_COMMON);
-        reactiveFfx = ffxApiGetResourceDX12(reactiveMask_.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
+        D3D12_RESOURCE_BARRIER reactToUav{};
+        reactToUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        reactToUav.Transition.pResource = reactiveMask_.Get();
+        reactToUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        reactToUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        reactToUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        cmdList->ResourceBarrier(1, &reactToUav);
+
+        FfxApiResource opaqueFfx = MakeColorFfxResource(opaqueRes, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        FfxApiResource reactOutFfx = ffxApiGetResourceDX12(reactiveMask_.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
+        reactOutFfx.description.format = FFX_API_SURFACE_FORMAT_R8_UNORM;
 
         ffxDispatchDescUpscaleGenerateReactiveMask reactDesc{};
         reactDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK;
-        reactDesc.commandList = cmdList_.Get();
+        reactDesc.commandList = cmdList;
         reactDesc.colorOpaqueOnly = opaqueFfx;
         reactDesc.colorPreUpscale = colorFfx;
-        reactDesc.outReactive = reactiveFfx;
+        reactDesc.outReactive = reactOutFfx;
         reactDesc.renderSize = { sub.renderWidth, sub.renderHeight };
-        reactDesc.scale = 1.0f;
-        reactDesc.cutoffThreshold = 0.2f;
-        reactDesc.binaryValue = 0.9f;
+        // Gentle non-binary auto-reactive mask: avoids stripping temporal AA from world-space
+        // ship monitor TextMeshPro screens while still suppressing bright particle ghosting.
+        reactDesc.scale = 0.25f;
+        reactDesc.cutoffThreshold = 0.35f;
+        reactDesc.binaryValue = 0.25f;
         reactDesc.flags =
             FFX_UPSCALE_AUTOREACTIVEFLAGS_APPLY_TONEMAP |
-            FFX_UPSCALE_AUTOREACTIVEFLAGS_APPLY_THRESHOLD |
             FFX_UPSCALE_AUTOREACTIVEFLAGS_USE_COMPONENTS_MAX;
 
         ffxReturnCode_t reactRc = ffx_->dispatch(&context_, &reactDesc.header);
-        if (reactRc != FFX_API_RETURN_OK)
+        if (reactRc == FFX_API_RETURN_OK)
         {
+            D3D12_RESOURCE_BARRIER reactToSrv{};
+            reactToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            reactToSrv.Transition.pResource = reactiveMask_.Get();
+            reactToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            reactToSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            reactToSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            cmdList->ResourceBarrier(1, &reactToSrv);
+
+            reactiveFfx = ffxApiGetResourceDX12(reactiveMask_.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            reactiveFfx.description.format = FFX_API_SURFACE_FORMAT_R8_UNORM;
+            reactiveTransitionedToRead = true;
+        }
+        else
+        {
+            D3D12_RESOURCE_BARRIER reactToCommon{};
+            reactToCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            reactToCommon.Transition.pResource = reactiveMask_.Get();
+            reactToCommon.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            reactToCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            reactToCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            cmdList->ResourceBarrier(1, &reactToCommon);
             reactiveFfx = {};
         }
     }
 
     ffxDispatchDescUpscale dispatchDesc{};
     dispatchDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
-    dispatchDesc.commandList = cmdList_.Get();
+    dispatchDesc.commandList = cmdList;
     dispatchDesc.color = colorFfx;
     dispatchDesc.depth = depthFfx;
     dispatchDesc.motionVectors = mvFfx;
@@ -545,56 +604,24 @@ bool FsrUpscalerEngine::Dispatch(
     dispatchDesc.flags = 0;
 
     ffxReturnCode_t rc = ffx_->dispatch(&context_, &dispatchDesc.header);
+
+    if (reactiveTransitionedToRead)
+    {
+        D3D12_RESOURCE_BARRIER reactToCommon{};
+        reactToCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        reactToCommon.Transition.pResource = reactiveMask_.Get();
+        reactToCommon.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        reactToCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        reactToCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+        cmdList->ResourceBarrier(1, &reactToCommon);
+    }
+
     if (rc != FFX_API_RETURN_OK)
     {
-        cmdList_->Close();
         LogError("FsrUpscaler: ffxDispatch failed rc=%u", rc);
         return false;
     }
 
-    // Ensure all UAV writes to output are flushed before returning resources to D3D11On12
-    D3D12_RESOURCE_BARRIER uavBarrier{};
-    uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    uavBarrier.UAV.pResource = outputRes.Get();
-    cmdList_->ResourceBarrier(1, &uavBarrier);
-
-    cmdList_->Close();
-    ID3D12CommandList* lists[] = { cmdList_.Get() };
-    queue_->ExecuteCommandLists(1, lists);
-
-    // Signal GPU fence asynchronously — NO synchronous CPU WaitForSingleObject here!
-    // D3D11On12 ReturnUnderlyingResource synchronizes D3D11 work to this GPU fence directly on the queue.
-    const uint64_t signalVal = ++fenceValue_;
-    HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
-    slotFenceValues_[slot] = SUCCEEDED(sigHr) ? signalVal : 0;
-
-    ComPtr<ID3D11On12Device2> dev2;
-    if (SUCCEEDED(d3d11On12->QueryInterface(IID_PPV_ARGS(&dev2))) && dev2)
-    {
-        ID3D11Resource* returnRes[5] = {
-            static_cast<ID3D11Resource*>(sub.colorInputTexture),
-            static_cast<ID3D11Resource*>(sub.depthInputTexture),
-            static_cast<ID3D11Resource*>(sub.motionVectorTexture),
-            static_cast<ID3D11Resource*>(sub.upscaleOutputTexture),
-            useAutoReactive ? static_cast<ID3D11Resource*>(sub.opaqueOnlyTexture) : nullptr
-        };
-        UINT count = useAutoReactive ? 5u : 4u;
-        ID3D12Fence* fences[1] = { fence_.Get() };
-        UINT64 values[1] = { signalVal };
-        for (UINT i = 0; i < count; ++i)
-        {
-            if (returnRes[i])
-            {
-                if (SUCCEEDED(sigHr))
-                    dev2->ReturnUnderlyingResource(returnRes[i], 1, values, fences);
-                else
-                    dev2->ReturnUnderlyingResource(returnRes[i], 0, nullptr, nullptr);
-            }
-        }
-    }
-
-    QueryPerformanceCounter(&t1);
-    outGpuMs = static_cast<float>(static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart));
     return true;
 }
 

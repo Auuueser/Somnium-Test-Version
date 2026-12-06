@@ -9,7 +9,9 @@ namespace Somnium.Plugin;
 
 internal sealed class NativeBridge : IDisposable
 {
-    private const int SubmissionRingSize = 3;
+    // Each gameplay frame stages 2 payloads (BeforePostProcess Upscale+FG + AfterPostProcess HUD-Less),
+    // and Unity's multithreaded renderer can have 2-3 frames in flight. 16 slots prevents ring overwrite races.
+    private const int SubmissionRingSize = 16;
 
     private readonly ManualLogSource _logger;
     private readonly IntPtr[] _submissionBuffers = new IntPtr[SubmissionRingSize];

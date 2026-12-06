@@ -74,30 +74,25 @@ internal sealed class SomniumResolutionController
             _lastSceneHandle = sceneHandle;
 
         bool planChanged = !_hasPlan || !_currentPlan.Equals(plan);
-        if (!forceImmediate && !planChanged && !sceneChanged && Time.frameCount < _nextRefreshFrame)
-        {
-            return _currentPlan;
-        }
-
-        _nextRefreshFrame = Time.frameCount + 45;
         bool resizedAny = false;
 
-        // 1. Primary gameplay RenderTexture owned by IngamePlayerSettings
+        // 1. Primary gameplay RenderTexture owned by IngamePlayerSettings (O(1) per-frame guard against FixCameraResolutions / SetPixelResolution)
         IngamePlayerSettings? gameSettings = IngamePlayerSettings.Instance;
         if (gameSettings != null && gameSettings.playerGameplayScreenTex != null)
         {
             resizedAny |= ResizeRenderTexture(gameSettings.playerGameplayScreenTex, plan.RenderWidth, plan.RenderHeight);
         }
 
-        // 2. Active gameplay camera targetTexture if different
+        // 2. Active gameplay camera targetTexture if different (O(1) per-frame check)
         if (gameplayCamera != null && gameplayCamera.targetTexture != null)
         {
             resizedAny |= ResizeRenderTexture(gameplayCamera.targetTexture, plan.RenderWidth, plan.RenderHeight);
         }
 
-        // 3. Terminal screen textures (refresh on scene/plan change to avoid per-frame FindObjectsOfType)
-        if (forceImmediate || planChanged || sceneChanged)
+        // 3. Terminal screen textures (refresh on scene/plan change or periodic throttle to avoid per-frame FindObjectsOfType)
+        if (forceImmediate || planChanged || sceneChanged || Time.frameCount >= _nextRefreshFrame)
         {
+            _nextRefreshFrame = Time.frameCount + 45;
             PruneDeadRecords();
             Terminal[] terminals = Object.FindObjectsOfType<Terminal>(includeInactive: true);
             foreach (Terminal term in terminals)
@@ -189,11 +184,17 @@ internal sealed class SomniumResolutionController
 
     private static void ResetCameraAspects(Camera? preferred)
     {
-        preferred?.ResetAspect();
-        Camera? active = StartOfRound.Instance?.activeCamera;
+        if (preferred != null)
+            preferred.ResetAspect();
+
+        StartOfRound? sor = StartOfRound.Instance;
+        Camera? active = sor != null ? sor.activeCamera : null;
         if (active != null && active != preferred)
             active.ResetAspect();
-        Camera? localCam = GameNetworkManager.Instance?.localPlayerController?.gameplayCamera;
+
+        GameNetworkManager? gnm = GameNetworkManager.Instance;
+        GameNetcodeStuff.PlayerControllerB? localPlayer = gnm != null ? gnm.localPlayerController : null;
+        Camera? localCam = localPlayer != null ? localPlayer.gameplayCamera : null;
         if (localCam != null && localCam != preferred && localCam != active)
             localCam.ResetAspect();
     }

@@ -89,6 +89,11 @@ internal sealed class SomniumFrameDriver : MonoBehaviour
         _overlay?.OnUpdate();
     }
 
+    private void LateUpdate()
+    {
+        _pipeline?.OnLateFrameUpdate();
+    }
+
     private void OnGUI()
     {
         _overlay?.OnGui();
