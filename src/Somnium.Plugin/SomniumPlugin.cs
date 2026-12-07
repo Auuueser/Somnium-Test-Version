@@ -79,6 +79,7 @@ internal sealed class SomniumFrameDriver : MonoBehaviour
 
     public void Bind(SomniumHdrpPipeline pipeline, SomniumOverlay overlay)
     {
+        useGUILayout = false;
         _pipeline = pipeline;
         _overlay = overlay;
     }

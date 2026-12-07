@@ -107,8 +107,8 @@ internal sealed class SomniumConfig
                 new AcceptableValueRange<float>(0.0f, 1.0f)));
 
         AutoReactiveMask = config.Bind("SuperResolution", "AutoReactiveMask", false,
-            P("开启自动响应遮罩（基于不透明画面与透明/雾/粒子差分；默认关闭以保持远景文字与薄雾稳定，需要减少粒子鬼影时可实时开启）。",
-              "Generate FSR auto-reactive mask from opaque vs translucent pass (default OFF for cleaner distant text/fog; toggle ON live if particle ghosting appears)."));
+            P("开启全局柔顺自动响应遮罩（减轻透明粒子鬼影且不影响远景文字稳定；队友移动头顶名称已由精准名称遮罩自动防鬼影，无需为此开启本项）。",
+              "Generate gentle global FSR auto-reactive mask for particles (moving teammate overhead nameplates are automatically de-ghosted even with this OFF)."));
 
         WorldTextFiltering = config.Bind("SuperResolution", "WorldTextFiltering", true,
             SomniumLocalization.WorldTextFilteringDescription(UseChinese));

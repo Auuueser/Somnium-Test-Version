@@ -21,6 +21,10 @@ void __stdcall SomniumUnityRenderEvent(int32_t eventId, void* data)
                 submission->outputHeight);
         }
     }
+    else if (eventId == SOMNIUM_EVENT_FINISH_UPSCALE)
+    {
+        somnium::SomniumRuntime::Instance().FinishUpscale();
+    }
     else if (eventId == SOMNIUM_EVENT_SHUTDOWN_RESOURCES)
     {
         somnium::SomniumRuntime::Instance().SetFrameGenerationState(0, 0);
@@ -64,6 +68,11 @@ SOMNIUM_API int32_t __cdecl Somnium_AntiLag2Update(int32_t enabled, uint32_t max
 SOMNIUM_API int32_t __cdecl Somnium_SetFrameGenerationState(int32_t enabled, uint32_t debugFlags)
 {
     return somnium::SomniumRuntime::Instance().SetFrameGenerationState(enabled, debugFlags);
+}
+
+SOMNIUM_API int32_t __cdecl Somnium_SetNameplateRects(const uint32_t* rects4xN, uint32_t count)
+{
+    return somnium::SomniumRuntime::Instance().SetNameplateRects(rects4xN, count);
 }
 
 SOMNIUM_API int32_t __cdecl Somnium_GetLastMessage(char* buffer, uint32_t bufferSize)

@@ -145,7 +145,7 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
     uint32_t maxRenderH,
     DXGI_FORMAT backBufferFormat,
     DXGI_FORMAT hudLessFormat,
-    bool /*asyncCompute*/,
+    bool asyncCompute,
     bool depthInverted,
     bool depthInfinite,
     bool mvJittered)
@@ -153,8 +153,10 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
     if (!device_ || !ffx_ || !ffx_->IsReady() || !fgSwapChainContext_)
         return false;
 
+    const bool allowAsync = asyncCompute && SomniumRuntime::Instance().IsSidecarMode();
     uint32_t flags = 0;
-    // Keep FG workloads on the direct game queue for D3D11On12 determinism (allowAsyncWorkloads=false in ConfigureForPresent)
+    if (allowAsync)
+        flags |= FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT;
     if (depthInverted)
         flags |= FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED;
     if (depthInfinite)
@@ -306,6 +308,9 @@ void FsrFrameGenEngine::OnBeforeResize()
         hudLessCopies_[i].Reset();
     hudLessCopyW_ = hudLessCopyH_ = 0;
     hudLessCopyFormat_ = DXGI_FORMAT_UNKNOWN;
+    externalHudLessRes_ = nullptr;
+    externalHudLessW_ = externalHudLessH_ = 0;
+    externalHudLessFormat_ = DXGI_FORMAT_UNKNOWN;
     hudLessFfxFormat_ = 0;
     displayW_ = displayH_ = 0;
     hasValidHudLessCopy_ = false;
@@ -332,6 +337,9 @@ void FsrFrameGenEngine::Shutdown()
         cmdAllocators_[i].Reset();
         slotFenceValues_[i] = 0;
     }
+    externalHudLessRes_ = nullptr;
+    externalHudLessW_ = externalHudLessH_ = 0;
+    externalHudLessFormat_ = DXGI_FORMAT_UNKNOWN;
     cmdList_.Reset();
     fence_.Reset();
     if (fenceEvent_)
@@ -380,7 +388,8 @@ bool FsrFrameGenEngine::BeginPrepareFrame(const SomniumFrameSubmission& sub, uin
     uint32_t scW = displayW_ ? displayW_ : sub.outputWidth;
     uint32_t scH = displayH_ ? displayH_ : sub.outputHeight;
     DXGI_FORMAT bbFmt = (backBufferFormat_ != DXGI_FORMAT_UNKNOWN) ? backBufferFormat_ : DXGI_FORMAT_R8G8B8A8_UNORM;
-    DXGI_FORMAT hlFmt = (frameRequestedHudLess_ && hasValidHudLessCopy_) ? hudLessCopyFormat_ : DXGI_FORMAT_UNKNOWN;
+    const DXGI_FORMAT activeHlFmt = externalHudLessRes_ ? externalHudLessFormat_ : hudLessCopyFormat_;
+    DXGI_FORMAT hlFmt = (frameRequestedHudLess_ && hasValidHudLessCopy_) ? activeHlFmt : DXGI_FORMAT_UNKNOWN;
 
     if (!EnsureCommandObjects())
         return false;
@@ -817,6 +826,57 @@ bool FsrFrameGenEngine::SubmitHudLessColorFromD3D12(
     return true;
 }
 
+bool FsrFrameGenEngine::RegisterExternalHudLessResource(
+    uint64_t frameId,
+    ID3D12Resource* res12,
+    uint32_t width,
+    uint32_t height,
+    DXGI_FORMAT concreteFormat)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!res12 || width == 0 || height == 0)
+        return false;
+
+    if (!loggedFirstHudLessDesc_)
+    {
+        loggedFirstHudLessDesc_ = true;
+        D3D12_RESOURCE_DESC srcDesc = res12->GetDesc();
+        LogInfo("  Sidecar zero-copy hudLess: %llux%u arr=%u mips=%u fmt=%u -> concreteFmt=%u (req=%ux%u)",
+            static_cast<unsigned long long>(srcDesc.Width), srcDesc.Height,
+            srcDesc.DepthOrArraySize, srcDesc.MipLevels,
+            static_cast<unsigned>(srcDesc.Format), static_cast<unsigned>(concreteFormat),
+            width, height);
+    }
+
+    externalHudLessRes_ = res12;
+    externalHudLessW_ = width;
+    externalHudLessH_ = height;
+    externalHudLessFormat_ = concreteFormat;
+    lastHudLessUnityFrameId_ = frameId;
+    hasValidHudLessCopy_ = true;
+    return true;
+}
+
+void FsrFrameGenEngine::ClearExternalHudLessResource()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!externalHudLessRes_)
+        return;
+
+    WaitForGpuIdle();
+    if (fgSwapChainContext_ && ffx_ && ffx_->dispatch)
+    {
+        ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 waitDesc{};
+        waitDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
+        ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header);
+    }
+    externalHudLessRes_ = nullptr;
+    externalHudLessW_ = 0;
+    externalHudLessH_ = 0;
+    externalHudLessFormat_ = DXGI_FORMAT_UNKNOWN;
+    hasValidHudLessCopy_ = (hudLessCopies_[hudLessLatestSlot_] != nullptr);
+}
+
 namespace {
 D3D12_RESOURCE_STATES FfxStateToD3D12State(uint32_t ffxState)
 {
@@ -992,14 +1052,17 @@ void FsrFrameGenEngine::ConfigureForPresent(
         dispatchFlags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW;
 
     FfxApiResource hudLessFfx{};
-    ID3D12Resource* latestHudLess = hudLessCopies_[hudLessLatestSlot_].Get();
-    const uint32_t resolvedHudLessFmt = ResolveFfxFormatForColor(hudLessCopyFormat_);
+    ID3D12Resource* latestHudLess = externalHudLessRes_ ? externalHudLessRes_ : hudLessCopies_[hudLessLatestSlot_].Get();
+    const uint32_t hlW = externalHudLessRes_ ? externalHudLessW_ : hudLessCopyW_;
+    const uint32_t hlH = externalHudLessRes_ ? externalHudLessH_ : hudLessCopyH_;
+    const DXGI_FORMAT hlFmt = externalHudLessRes_ ? externalHudLessFormat_ : hudLessCopyFormat_;
+    const uint32_t resolvedHudLessFmt = ResolveFfxFormatForColor(hlFmt);
     const uint32_t resolvedBbFmt = ResolveFfxFormatForColor(backBufferFormat);
     const bool hudLessFormatCompatible =
         hasValidHudLessCopy_ &&
         latestHudLess != nullptr &&
-        hudLessCopyW_ == displayW &&
-        hudLessCopyH_ == displayH &&
+        hlW == displayW &&
+        hlH == displayH &&
         (resolvedHudLessFmt == resolvedBbFmt || (hudLessFfxFormat_ != 0 && resolvedHudLessFmt == hudLessFfxFormat_));
 
     if (enableNow && frameRequestedHudLess_ && SomniumRuntime::Instance().IsHudLessEnabled() && hudLessFormatCompatible)
@@ -1009,6 +1072,8 @@ void FsrFrameGenEngine::ConfigureForPresent(
 
     const bool usePresentCallback = enableNow && antiLag2_ && antiLag2_->IsActive();
 
+    const bool allowAsyncNow = enableNow && frameRequestedAsync_ && ((fgCreateFlags_ & FFX_FRAMEGENERATION_ENABLE_ASYNC_WORKLOAD_SUPPORT) != 0);
+
     ffxConfigureDescFrameGeneration cfg{};
     cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
     cfg.swapChain = swapChain;
@@ -1017,7 +1082,7 @@ void FsrFrameGenEngine::ConfigureForPresent(
     cfg.frameGenerationCallback = &FrameGenDispatchCallback;
     cfg.frameGenerationCallbackUserContext = this;
     cfg.frameGenerationEnabled = enableNow;
-    cfg.allowAsyncWorkloads = false;
+    cfg.allowAsyncWorkloads = allowAsyncNow;
     cfg.HUDLessColor = hudLessFfx;
     cfg.flags = dispatchFlags;
     cfg.onlyPresentGenerated = false;

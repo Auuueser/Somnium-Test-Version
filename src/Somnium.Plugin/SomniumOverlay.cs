@@ -14,6 +14,9 @@ internal sealed class SomniumOverlay
     private GUIStyle? _textStyle;
     private SomniumRuntimeStatus _cachedStatus;
     private float _nextStatusPollTime;
+    private string _cachedOverlayText = string.Empty;
+    private static readonly Rect OverlayRect = new(12f, 12f, 600f, 138f);
+    private static readonly Rect OverlayTextRect = new(22f, 18f, 580f, 126f);
 
     public SomniumOverlay(NativeBridge native, SomniumHdrpPipeline pipeline, SomniumConfig config)
     {
@@ -35,6 +38,10 @@ internal sealed class SomniumOverlay
         {
             _nextStatusPollTime = Time.unscaledTime + 0.25f;
             _native.TryGetRuntimeStatus(out _cachedStatus);
+            if (_config.OverlayEnabled.Value)
+            {
+                _cachedOverlayText = BuildOverlayText();
+            }
         }
     }
 
@@ -43,7 +50,21 @@ internal sealed class SomniumOverlay
         if (!_config.OverlayEnabled.Value)
             return;
 
+        if (Event.current == null || Event.current.type != EventType.Repaint)
+            return;
+
         EnsureStyles();
+        if (string.IsNullOrEmpty(_cachedOverlayText))
+        {
+            _cachedOverlayText = BuildOverlayText();
+        }
+
+        GUI.Box(OverlayRect, GUIContent.none, _boxStyle);
+        GUI.Label(OverlayTextRect, _cachedOverlayText, _textStyle);
+    }
+
+    private string BuildOverlayText()
+    {
         var flags = (SomniumStatusFlags)_cachedStatus.StatusFlags;
 
         string swapDims = _cachedStatus.SwapChainWidth > 0 && _cachedStatus.SwapChainHeight > 0
@@ -144,7 +165,7 @@ internal sealed class SomniumOverlay
 
         string diagLine = $"HUD: {_pipeline.ActiveHudTextureSummary} | MV:{(_pipeline.LastMotionVectorsEnabled ? "ON" : "OFF")} | SR Ok:{_cachedStatus.UpscaleDispatchCount} Fail:{_cachedStatus.UpscaleFailureCount}";
 
-        string text =
+        return
             $"Somnium v{SomniumConstants.PluginVersion}  [{_config.OverlayToggleKey.Value}]\n" +
             $"Backend: {backend}\n" +
             $"{fpsLine}\n" +
@@ -152,10 +173,6 @@ internal sealed class SomniumOverlay
             $"{fgLine}\n" +
             $"{al2Line}\n" +
             $"{diagLine}";
-
-        var rect = new Rect(12f, 12f, 600f, 138f);
-        GUI.Box(rect, GUIContent.none, _boxStyle);
-        GUI.Label(new Rect(rect.x + 10f, rect.y + 6f, rect.width - 20f, rect.height - 12f), text, _textStyle);
     }
 
     private void EnsureStyles()

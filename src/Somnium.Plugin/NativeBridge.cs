@@ -18,9 +18,20 @@ internal sealed class NativeBridge : IDisposable
     private int _ringIndex;
     private IntPtr _renderEventFunc;
     private bool _nativeAvailable;
+    private bool _isD3D11On12Active;
     private bool _disposed;
 
+    // Lightweight caches to avoid redundant per-frame P/Invoke + native mutex calls
+    private int _cachedJitterRenderW;
+    private int _cachedJitterDisplayW;
+    private int _cachedJitterPhases;
+    private bool _hasLastFgState;
+    private bool _lastFgEnabled;
+    private SomniumFrameFlags _lastFgDebugFlags;
+    private bool _hadNameplateRects;
+
     public bool IsNativeLoaded => _nativeAvailable;
+    public bool IsD3D11On12Active => _isD3D11On12Active;
     public IntPtr RenderEventFunc => _renderEventFunc;
 
     public NativeBridge(ManualLogSource logger, string pluginDirectory)
@@ -65,6 +76,7 @@ internal sealed class NativeBridge : IDisposable
             if (TryGetRuntimeStatus(out SomniumRuntimeStatus status))
             {
                 var flags = (SomniumStatusFlags)status.StatusFlags;
+                _isD3D11On12Active = flags.HasFlag(SomniumStatusFlags.D3D11On12Ready);
                 _logger.LogInfo(
                     $"Somnium.Native connected (ABI v{status.AbiVersion}): " +
                     $"Proxy={flags.HasFlag(SomniumStatusFlags.ProxyActive)}, " +
@@ -100,19 +112,31 @@ internal sealed class NativeBridge : IDisposable
 
     public int GetJitterPhaseCount(int renderWidth, int displayWidth)
     {
+        if (renderWidth > 0 && displayWidth > 0 &&
+            renderWidth == _cachedJitterRenderW &&
+            displayWidth == _cachedJitterDisplayW &&
+            _cachedJitterPhases >= 8)
+        {
+            return _cachedJitterPhases;
+        }
+
+        int phases = FrameStateTracker.ComputeRecommendedJitterPhaseCount(renderWidth, displayWidth);
         if (_nativeAvailable && renderWidth > 0 && displayWidth > 0)
         {
             try
             {
-                if (Somnium_GetJitterPhaseCount((uint)renderWidth, (uint)displayWidth, out int phases) == 0 && phases >= 8)
-                    return phases;
+                if (Somnium_GetJitterPhaseCount((uint)renderWidth, (uint)displayWidth, out int nativePhases) == 0 && nativePhases >= 8)
+                    phases = nativePhases;
             }
             catch
             {
-                // Fallback below
+                // Fallback above
             }
         }
-        return FrameStateTracker.ComputeRecommendedJitterPhaseCount(renderWidth, displayWidth);
+        _cachedJitterRenderW = renderWidth;
+        _cachedJitterDisplayW = displayWidth;
+        _cachedJitterPhases = phases;
+        return phases;
     }
 
     public void GetJitterOffset(int index, int phaseCount, out float jitterX, out float jitterY)
@@ -159,9 +183,33 @@ internal sealed class NativeBridge : IDisposable
     {
         if (!_nativeAvailable)
             return;
+        if (_hasLastFgState && _lastFgEnabled == enabled && _lastFgDebugFlags == debugFlags)
+            return;
+
         try
         {
             Somnium_SetFrameGenerationState(enabled ? 1 : 0, (uint)debugFlags);
+            _hasLastFgState = true;
+            _lastFgEnabled = enabled;
+            _lastFgDebugFlags = debugFlags;
+        }
+        catch
+        {
+            // Non-fatal
+        }
+    }
+
+    public void SetNameplateRects(uint[] rects4xN, uint count)
+    {
+        if (!_nativeAvailable)
+            return;
+        if (count == 0 && !_hadNameplateRects)
+            return;
+
+        try
+        {
+            Somnium_SetNameplateRects(count > 0 ? rects4xN : null, count);
+            _hadNameplateRects = count > 0;
         }
         catch
         {
@@ -208,6 +256,7 @@ internal sealed class NativeBridge : IDisposable
     public const int EventDispatchUpscale = 0x534F0001;
     public const int EventPrepareFrameGen = 0x534F0002;
     public const int EventShutdownResources = 0x534F0003;
+    public const int EventFinishUpscale = 0x534F0004;
 
     private const uint LoadLibrarySearchDllLoadDir = 0x00000100;
     private const uint LoadLibrarySearchDefaultDirs = 0x00001000;
@@ -232,6 +281,9 @@ internal sealed class NativeBridge : IDisposable
 
     [DllImport(SomniumConstants.NativeDllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern int Somnium_SetFrameGenerationState(int enabled, uint debugFlags);
+
+    [DllImport(SomniumConstants.NativeDllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int Somnium_SetNameplateRects(uint[]? rects4xN, uint count);
 
     [DllImport(SomniumConstants.NativeDllName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]
     private static extern int Somnium_GetLastMessage(StringBuilder buffer, uint bufferSize);

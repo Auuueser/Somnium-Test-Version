@@ -97,7 +97,8 @@ public:
     // Prepare context & auto-reactive mask BEFORE opening a command list or unwrapping resources
     bool PrepareForDispatch(const SomniumFrameSubmission& sub, bool wantAutoReactive);
 
-    // Record auto-reactive + FSR 3.1.x upscale onto a caller-owned open command list (single-unwrap path)
+    // Record auto-reactive + FSR 3.1.x/4.x upscale onto a caller-owned open command list (single-unwrap path).
+    // When prebuiltReactiveRes is provided (already in NON_PIXEL_SHADER_RESOURCE), it is used directly.
     bool RecordDispatch(
         ID3D12GraphicsCommandList* cmdList,
         const SomniumFrameSubmission& sub,
@@ -105,7 +106,8 @@ public:
         ID3D12Resource* depthRes,
         ID3D12Resource* mvRes,
         ID3D12Resource* outputRes,
-        ID3D12Resource* opaqueRes);
+        ID3D12Resource* opaqueRes,
+        ID3D12Resource* prebuiltReactiveRes = nullptr);
 
     void GetProviderVersion(uint32_t& major, uint32_t& minor, uint32_t& patch) const
     {
@@ -213,6 +215,18 @@ public:
         uint32_t width,
         uint32_t height);
 
+    // Zero-copy external HUD-less resource registration for Native DX11 Sidecar 4-slot shared ring.
+    // Caller guarantees res12 remains valid in D3D12_RESOURCE_STATE_COMMON across at least kFgRingSize
+    // frames and calls ClearExternalHudLessResource() before destroying or resizing the shared ring.
+    bool RegisterExternalHudLessResource(
+        uint64_t frameId,
+        ID3D12Resource* res12,
+        uint32_t width,
+        uint32_t height,
+        DXGI_FORMAT concreteFormat);
+
+    void ClearExternalHudLessResource();
+
     void SetUserState(bool enabled, uint32_t debugFlags);
 
     // Called by SomniumSwapChainProxy right before calling real/FG swapChain->Present()
@@ -298,6 +312,12 @@ private:
     DXGI_FORMAT hudLessCopyFormat_ = DXGI_FORMAT_UNKNOWN;
     bool hasValidHudLessCopy_ = false;
 
+    // Zero-copy external shared HUD-less ring pointer owned by Dx11Sidecar (stays in D3D12_RESOURCE_STATE_COMMON)
+    ID3D12Resource* externalHudLessRes_ = nullptr;
+    uint32_t externalHudLessW_ = 0;
+    uint32_t externalHudLessH_ = 0;
+    DXGI_FORMAT externalHudLessFormat_ = DXGI_FORMAT_UNKNOWN;
+
     std::atomic<bool> activeGenerating_{ false };
     std::atomic<uint64_t> prepareCount_{ 0 };
     std::atomic<uint64_t> realPresentCount_{ 0 };
@@ -355,9 +375,11 @@ public:
     int32_t GetJitterPhaseCount(uint32_t renderW, uint32_t displayW, int32_t* outPhases);
     int32_t GetJitterOffset(int32_t index, int32_t phaseCount, float* outX, float* outY);
     int32_t SubmitFrame(const SomniumFrameSubmission* submission);
+    int32_t FinishUpscale();
     int32_t SubmitHudLessColor(uint64_t frameId, void* hudLessD3D11Texture, uint32_t width, uint32_t height);
     int32_t AntiLag2Update(int32_t enabled, uint32_t maxFps);
     int32_t SetFrameGenerationState(int32_t enabled, uint32_t debugFlags);
+    int32_t SetNameplateRects(const uint32_t* rects4xN, uint32_t count);
 
     void NotifySwapChainMetrics(uint32_t w, uint32_t h, DXGI_FORMAT fmt, uint32_t buffers, bool allowTearing);
     void RecordPresentFps();
@@ -441,6 +463,12 @@ private:
     std::atomic<int32_t> lastErrorCode_{ 0 };
     std::atomic<float> lastUpscaleGpuMs_{ 0.0f };
     std::atomic<float> effectivePresentedFps_{ 0.0f };
+
+    // Targeted screen-space bounding boxes (minX, minY, maxX, maxY) of visible remote teammate nameplates
+    static constexpr uint32_t kMaxNameplateRects = 8;
+    std::mutex nameplateMutex_;
+    uint32_t nameplateRects_[kMaxNameplateRects * 4]{};
+    uint32_t nameplateRectCount_ = 0;
 
     // FPS tracking
     std::mutex fpsMutex_;

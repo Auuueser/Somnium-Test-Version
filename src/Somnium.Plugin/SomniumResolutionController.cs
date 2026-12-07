@@ -21,8 +21,8 @@ internal sealed class SomniumResolutionController
     private ResolutionPlan _currentPlan;
     private bool _hasPlan;
     private bool _ownsTextures;
-    private int _nextRefreshFrame;
     private int _lastSceneHandle = int.MinValue;
+    private Terminal[]? _cachedTerminals;
 
     public ResolutionPlan CurrentPlan => _currentPlan;
     public bool ExternalResolutionModPresent => _externalResolutionModPresent;
@@ -89,14 +89,31 @@ internal sealed class SomniumResolutionController
             resizedAny |= ResizeRenderTexture(gameplayCamera.targetTexture, plan.RenderWidth, plan.RenderHeight);
         }
 
-        // 3. Terminal screen textures (refresh on scene/plan change or periodic throttle to avoid per-frame FindObjectsOfType)
-        if (forceImmediate || planChanged || sceneChanged || Time.frameCount >= _nextRefreshFrame)
+        // 3. Terminal screen textures (cache Terminal[] and only rescan on scene/plan change or dead ref — avoids periodic FindObjectsOfType hitches)
+        bool needTerminalRescan = forceImmediate || planChanged || sceneChanged || _cachedTerminals == null;
+        if (!needTerminalRescan && _cachedTerminals != null)
         {
-            _nextRefreshFrame = Time.frameCount + 45;
-            PruneDeadRecords();
-            Terminal[] terminals = Object.FindObjectsOfType<Terminal>(includeInactive: true);
-            foreach (Terminal term in terminals)
+            for (int i = 0; i < _cachedTerminals.Length; i++)
             {
+                if (_cachedTerminals[i] == null)
+                {
+                    needTerminalRescan = true;
+                    break;
+                }
+            }
+        }
+        if (needTerminalRescan)
+        {
+            PruneDeadRecords();
+            _cachedTerminals = Object.FindObjectsOfType<Terminal>(includeInactive: true);
+        }
+        if (_cachedTerminals != null)
+        {
+            for (int i = 0; i < _cachedTerminals.Length; i++)
+            {
+                Terminal term = _cachedTerminals[i];
+                if (term == null)
+                    continue;
                 if (term.playerScreenTex != null)
                     resizedAny |= ResizeRenderTexture(term.playerScreenTex, plan.RenderWidth, plan.RenderHeight);
                 if (term.playerScreenTexHighRes != null)

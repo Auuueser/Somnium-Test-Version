@@ -141,6 +141,7 @@ public class NativeAbiTests
         // Bits 0..13 are already allocated (1u << 9 is MotionVectorsJittered); PreferFsr4 must be bit 14 without collisions.
         Assert.Equal(1u << 9, (uint)SomniumFrameFlags.MotionVectorsJittered);
         Assert.Equal(1u << 14, (uint)SomniumFrameFlags.PreferFsr4);
+        Assert.Equal(1u << 15, (uint)SomniumFrameFlags.DeferCopyBack);
 
         SomniumFrameFlags existingMask =
             SomniumFrameFlags.ResetHistory |

@@ -827,11 +827,17 @@ int main(int argc, char** argv)
         ? ((st.statusFlags & SOMNIUM_STATUS_D3D11ON12_READY) != 0)
         : ((st.statusFlags & SOMNIUM_STATUS_D3D11ON12_READY) == 0);
 
+    wchar_t disableTearingEnv[8]{};
+    const bool expectTearingOff = (GetEnvironmentVariableW(L"SOMNIUM_DISABLE_TEARING", disableTearingEnv, 8) > 0 && disableTearingEnv[0] == L'1');
+    const bool tearingOk = expectTearingOff
+        ? ((st.statusFlags & SOMNIUM_STATUS_ALLOW_TEARING) == 0)
+        : ((st.statusFlags & SOMNIUM_STATUS_ALLOW_TEARING) != 0);
+
     bool passed =
         (st.statusFlags & SOMNIUM_STATUS_PROXY_ACTIVE) != 0 &&
         modeOk &&
         (st.statusFlags & SOMNIUM_STATUS_D3D12_SWAPCHAIN_READY) != 0 &&
-        (st.statusFlags & SOMNIUM_STATUS_ALLOW_TEARING) == 0 &&
+        tearingOk &&
         (st.statusFlags & SOMNIUM_STATUS_FSR_UPSCALER_READY) != 0 &&
         (st.statusFlags & SOMNIUM_STATUS_FSR_FRAMEGEN_READY) != 0 &&
         st.fsrUpscalerVersionMajor == 3 &&

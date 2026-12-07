@@ -473,8 +473,10 @@ bool FsrUpscalerEngine::PrepareForDispatch(const SomniumFrameSubmission& sub, bo
     if (sub.flags & SOMNIUM_FRAME_MV_JITTERED)
         createFlags |= FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCELLATION;
 
-    wchar_t preferFsr4Env[8]{};
-    const bool envPreferFsr4 = (GetEnvironmentVariableW(L"SOMNIUM_PREFER_FSR4", preferFsr4Env, 8) > 0 && preferFsr4Env[0] == L'1');
+    static const bool envPreferFsr4 = []() {
+        wchar_t buf[8]{};
+        return GetEnvironmentVariableW(L"SOMNIUM_PREFER_FSR4", buf, 8) > 0 && buf[0] == L'1';
+    }();
     const bool preferFsr4 = envPreferFsr4 || ((sub.flags & SOMNIUM_FRAME_PREFER_FSR4) != 0);
 
     if (!EnsureFence())
@@ -496,7 +498,8 @@ bool FsrUpscalerEngine::RecordDispatch(
     ID3D12Resource* depthRes,
     ID3D12Resource* mvRes,
     ID3D12Resource* outputRes,
-    ID3D12Resource* opaqueRes)
+    ID3D12Resource* opaqueRes,
+    ID3D12Resource* prebuiltReactiveRes)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!cmdList || !context_ || !ffx_ || !ffx_->dispatch)
@@ -513,68 +516,76 @@ bool FsrUpscalerEngine::RecordDispatch(
 
     FfxApiResource reactiveFfx{};
     bool reactiveTransitionedToRead = false;
-    const bool useAutoReactive =
-        ((sub.flags & SOMNIUM_FRAME_ENABLE_AUTO_REACTIVE) != 0) &&
-        opaqueRes != nullptr &&
-        reactiveMask_ != nullptr &&
-        reactiveW_ == sub.renderWidth &&
-        reactiveH_ == sub.renderHeight;
-
-    if (useAutoReactive)
+    if (prebuiltReactiveRes != nullptr)
     {
-        D3D12_RESOURCE_BARRIER reactToUav{};
-        reactToUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        reactToUav.Transition.pResource = reactiveMask_.Get();
-        reactToUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        reactToUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-        reactToUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        cmdList->ResourceBarrier(1, &reactToUav);
+        reactiveFfx = ffxApiGetResourceDX12(prebuiltReactiveRes, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        reactiveFfx.description.format = FFX_API_SURFACE_FORMAT_R8_UNORM;
+    }
+    else
+    {
+        const bool useAutoReactive =
+            ((sub.flags & SOMNIUM_FRAME_ENABLE_AUTO_REACTIVE) != 0) &&
+            opaqueRes != nullptr &&
+            reactiveMask_ != nullptr &&
+            reactiveW_ == sub.renderWidth &&
+            reactiveH_ == sub.renderHeight;
 
-        FfxApiResource opaqueFfx = MakeColorFfxResource(opaqueRes, FFX_API_RESOURCE_STATE_COMPUTE_READ);
-        FfxApiResource reactOutFfx = ffxApiGetResourceDX12(reactiveMask_.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
-        reactOutFfx.description.format = FFX_API_SURFACE_FORMAT_R8_UNORM;
-
-        ffxDispatchDescUpscaleGenerateReactiveMask reactDesc{};
-        reactDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK;
-        reactDesc.commandList = cmdList;
-        reactDesc.colorOpaqueOnly = opaqueFfx;
-        reactDesc.colorPreUpscale = colorFfx;
-        reactDesc.outReactive = reactOutFfx;
-        reactDesc.renderSize = { sub.renderWidth, sub.renderHeight };
-        // Gentle non-binary auto-reactive mask: avoids stripping temporal AA from world-space
-        // ship monitor TextMeshPro screens while still suppressing bright particle ghosting.
-        reactDesc.scale = 0.25f;
-        reactDesc.cutoffThreshold = 0.35f;
-        reactDesc.binaryValue = 0.25f;
-        reactDesc.flags =
-            FFX_UPSCALE_AUTOREACTIVEFLAGS_APPLY_TONEMAP |
-            FFX_UPSCALE_AUTOREACTIVEFLAGS_USE_COMPONENTS_MAX;
-
-        ffxReturnCode_t reactRc = ffx_->dispatch(&context_, &reactDesc.header);
-        if (reactRc == FFX_API_RETURN_OK)
+        if (useAutoReactive)
         {
-            D3D12_RESOURCE_BARRIER reactToSrv{};
-            reactToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            reactToSrv.Transition.pResource = reactiveMask_.Get();
-            reactToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            reactToSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            reactToSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            cmdList->ResourceBarrier(1, &reactToSrv);
+            D3D12_RESOURCE_BARRIER reactToUav{};
+            reactToUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            reactToUav.Transition.pResource = reactiveMask_.Get();
+            reactToUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            reactToUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            reactToUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            cmdList->ResourceBarrier(1, &reactToUav);
 
-            reactiveFfx = ffxApiGetResourceDX12(reactiveMask_.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
-            reactiveFfx.description.format = FFX_API_SURFACE_FORMAT_R8_UNORM;
-            reactiveTransitionedToRead = true;
-        }
-        else
-        {
-            D3D12_RESOURCE_BARRIER reactToCommon{};
-            reactToCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            reactToCommon.Transition.pResource = reactiveMask_.Get();
-            reactToCommon.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            reactToCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            reactToCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-            cmdList->ResourceBarrier(1, &reactToCommon);
-            reactiveFfx = {};
+            FfxApiResource opaqueFfx = MakeColorFfxResource(opaqueRes, FFX_API_RESOURCE_STATE_COMPUTE_READ);
+            FfxApiResource reactOutFfx = ffxApiGetResourceDX12(reactiveMask_.Get(), FFX_API_RESOURCE_STATE_UNORDERED_ACCESS, FFX_API_RESOURCE_USAGE_UAV);
+            reactOutFfx.description.format = FFX_API_SURFACE_FORMAT_R8_UNORM;
+
+            ffxDispatchDescUpscaleGenerateReactiveMask reactDesc{};
+            reactDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE_GENERATEREACTIVEMASK;
+            reactDesc.commandList = cmdList;
+            reactDesc.colorOpaqueOnly = opaqueFfx;
+            reactDesc.colorPreUpscale = colorFfx;
+            reactDesc.outReactive = reactOutFfx;
+            reactDesc.renderSize = { sub.renderWidth, sub.renderHeight };
+            // Gentle non-binary auto-reactive mask: preserves rock-solid temporal AA on static ship
+            // monitor text and distant thin lines (moving teammate nameplates use targeted reactive mask).
+            reactDesc.scale = 0.25f;
+            reactDesc.cutoffThreshold = 0.35f;
+            reactDesc.binaryValue = 0.25f;
+            reactDesc.flags =
+                FFX_UPSCALE_AUTOREACTIVEFLAGS_APPLY_TONEMAP |
+                FFX_UPSCALE_AUTOREACTIVEFLAGS_USE_COMPONENTS_MAX;
+
+            ffxReturnCode_t reactRc = ffx_->dispatch(&context_, &reactDesc.header);
+            if (reactRc == FFX_API_RETURN_OK)
+            {
+                D3D12_RESOURCE_BARRIER reactToSrv{};
+                reactToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                reactToSrv.Transition.pResource = reactiveMask_.Get();
+                reactToSrv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                reactToSrv.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                reactToSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                cmdList->ResourceBarrier(1, &reactToSrv);
+
+                reactiveFfx = ffxApiGetResourceDX12(reactiveMask_.Get(), FFX_API_RESOURCE_STATE_COMPUTE_READ);
+                reactiveFfx.description.format = FFX_API_SURFACE_FORMAT_R8_UNORM;
+                reactiveTransitionedToRead = true;
+            }
+            else
+            {
+                D3D12_RESOURCE_BARRIER reactToCommon{};
+                reactToCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                reactToCommon.Transition.pResource = reactiveMask_.Get();
+                reactToCommon.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                reactToCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                reactToCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                cmdList->ResourceBarrier(1, &reactToCommon);
+                reactiveFfx = {};
+            }
         }
     }
 

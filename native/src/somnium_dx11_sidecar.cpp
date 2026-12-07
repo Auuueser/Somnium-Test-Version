@@ -67,12 +67,126 @@ void main(uint3 dtid : SV_DispatchThreadID)
 }
 )";
 
+// Fused single-pass compute shader: reads Unity D3D11 depth & MV ONCE and writes:
+//  - u0: unflipped R32_FLOAT depth for FSR Super Resolution
+//  - u1: Y-flipped R32_FLOAT depth for FSR 3 Frame Generation
+//  - u2: Y-flipped motion vectors for FSR 3 Frame Generation
+static constexpr const char* kDepthAndFgPrepHlsl = R"(
+cbuffer FgFlipParams : register(b0)
+{
+    uint gRenderW;
+    uint gRenderH;
+    uint gPad0;
+    uint gPad1;
+};
+
+Texture2D<float> gDepthIn : register(t0);
+Texture2D<float2> gMvIn : register(t1);
+RWTexture2D<float> gSrDepthOut : register(u0);
+RWTexture2D<float> gFgDepthOut : register(u1);
+RWTexture2D<float2> gFgMvOut : register(u2);
+
+[numthreads(8, 8, 1)]
+void main(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x < gRenderW && dtid.y < gRenderH)
+    {
+        float d = gDepthIn.Load(int3(dtid.xy, 0));
+        float2 mv = gMvIn.Load(int3(dtid.xy, 0));
+        uint flipY = (gRenderH - 1u) - dtid.y;
+        uint2 flipCoord = uint2(dtid.x, flipY);
+        gSrDepthOut[dtid.xy] = d;
+        gFgDepthOut[flipCoord] = d;
+        gFgMvOut[flipCoord] = mv;
+    }
+}
+)";
+
+// Targeted + gentle auto-reactive mask shader:
+// - Inside visible remote teammate nameplate rects: marks exact glyph pixels (delta >= 0.04 in Reinhard space)
+//   with reactive=0.92 so FSR 3.1.6 breaks temporal ghosting on moving player names cleanly.
+// - Outside nameplate rects: 0.0 when global AutoReactive is OFF (100% untouched TAA on ship monitors & distant
+//   thin lines!), or gentle non-binary reactive when global AutoReactive is ON (zero text/line shimmer!).
+static constexpr const char* kReactiveMaskHlsl = R"(
+cbuffer ReactiveParams : register(b0)
+{
+    uint gRenderW;
+    uint gRenderH;
+    uint gGlobalAutoReactive;
+    uint gRectCount;
+    uint4 gRects[8];
+};
+
+Texture2D<float4> gColorIn : register(t0);
+Texture2D<float4> gOpaqueIn : register(t1);
+RWTexture2D<unorm float> gReactiveOut : register(u0);
+
+float3 ReinhardTonemap(float3 c)
+{
+    c = max(c, 0.0f);
+    float m = max(c.r, max(c.g, c.b));
+    return c / (m + 1.0f);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= gRenderW || dtid.y >= gRenderH)
+        return;
+
+    bool inNameplate = false;
+    [unroll]
+    for (uint i = 0; i < 8; ++i)
+    {
+        if (i < gRectCount)
+        {
+            uint4 r = gRects[i];
+            if (dtid.x >= r.x && dtid.x <= r.z && dtid.y >= r.y && dtid.y <= r.w)
+            {
+                inNameplate = true;
+            }
+        }
+    }
+
+    if (!inNameplate && gGlobalAutoReactive == 0u)
+    {
+        gReactiveOut[dtid.xy] = 0.0f;
+        return;
+    }
+
+    float3 col = ReinhardTonemap(gColorIn.Load(int3(dtid.xy, 0)).rgb);
+    float3 opq = ReinhardTonemap(gOpaqueIn.Load(int3(dtid.xy, 0)).rgb);
+    float3 diff = abs(col - opq);
+    float delta = max(diff.r, max(diff.g, diff.b));
+
+    float reactive = 0.0f;
+    if (inNameplate)
+    {
+        reactive = (delta >= 0.04f) ? 0.92f : 0.0f;
+    }
+    else
+    {
+        reactive = (delta > 0.15f) ? saturate((delta - 0.15f) * 0.45f) : 0.0f;
+    }
+    gReactiveOut[dtid.xy] = reactive;
+}
+)";
+
 struct FgFlipCbData
 {
     uint32_t renderW;
     uint32_t renderH;
     uint32_t pad0;
     uint32_t pad1;
+};
+
+struct ReactiveCbData
+{
+    uint32_t renderW;
+    uint32_t renderH;
+    uint32_t globalAutoReactive;
+    uint32_t rectCount;
+    uint32_t rects[8 * 4];
 };
 
 DXGI_FORMAT ResolveSharedConcreteFormat(DXGI_FORMAT srcFmt, bool isMv)
@@ -138,7 +252,7 @@ DXGI_FORMAT ResolveDepthSrvFormat(DXGI_FORMAT fmt)
     }
 }
 
-// RAII helper: saves and restores OM RTVs/DSV plus CS shader, CB[0], SRV[0..1], UAV[0..1]
+// RAII helper: saves and restores OM RTVs/DSV plus CS shader, CB[0], SRV[0..1], UAV[0..2]
 // so Unity's D3D11 pipeline state is 100% untouched and OM-bound DSV/RTVs never null out our CS SRVs.
 struct ScopedDx11ComputeState
 {
@@ -150,7 +264,7 @@ struct ScopedDx11ComputeState
     UINT prevInstanceCount = 8;
     ID3D11Buffer* prevCb[1]{};
     ID3D11ShaderResourceView* prevSrvs[2]{};
-    ID3D11UnorderedAccessView* prevUavs[2]{};
+    ID3D11UnorderedAccessView* prevUavs[3]{};
 
     explicit ScopedDx11ComputeState(ID3D11DeviceContext* c) : ctx(c)
     {
@@ -160,13 +274,13 @@ struct ScopedDx11ComputeState
         ctx->CSGetShader(&prevCs, prevInstances, &prevInstanceCount);
         ctx->CSGetConstantBuffers(0, 1, prevCb);
         ctx->CSGetShaderResources(0, 2, prevSrvs);
-        ctx->CSGetUnorderedAccessViews(0, 2, prevUavs);
+        ctx->CSGetUnorderedAccessViews(0, 3, prevUavs);
     }
 
     ~ScopedDx11ComputeState()
     {
         if (!ctx) return;
-        ctx->CSSetUnorderedAccessViews(0, 2, prevUavs, nullptr);
+        ctx->CSSetUnorderedAccessViews(0, 3, prevUavs, nullptr);
         ctx->CSSetShaderResources(0, 2, prevSrvs);
         ctx->CSSetConstantBuffers(0, 1, prevCb);
         ctx->CSSetShader(prevCs.Get(), prevInstances, prevInstanceCount);
@@ -297,9 +411,14 @@ struct SomniumRuntime::Dx11Sidecar
     ComPtr<ID3D11DeviceContext> ctx11;
     ComPtr<ID3D11DeviceContext4> ctx11_4;
 
+    static constexpr uint32_t kCmdRingSize = 3;
+    static constexpr uint32_t kHudLessRingSize = 4;
+
     ComPtr<ID3D12Device> dev12;
     ComPtr<ID3D12CommandQueue> queue12;
-    ComPtr<ID3D12CommandAllocator> cmdAlloc;
+    ComPtr<ID3D12CommandAllocator> cmdAllocs[kCmdRingSize];
+    uint64_t cmdFenceVals[kCmdRingSize]{};
+    uint32_t cmdRingSlot = 0;
     ComPtr<ID3D12GraphicsCommandList> cmdList;
     ComPtr<ID3D12InfoQueue> infoQueue;
 
@@ -309,12 +428,20 @@ struct SomniumRuntime::Dx11Sidecar
     uint64_t fenceVal = 0;
     uint64_t lastDx12DoneVal = 0;
     uint64_t lastCopyBackVal = 0;
-    uint64_t lastHudLessDx12Val = 0;
 
-    // D3D11 compute shaders for R32_FLOAT depth extraction (unflipped SR) and Y-flipped FG depth+MV
+    // Deferred DX11 Wait + CopyBack state (allows DX12 FSR SR + FG PrepareV2 to overlap with DX11 HDRP post-process!)
+    uint64_t pendingDx12WaitVal = 0;
+    ComPtr<ID3D11Texture2D> pendingUnityOutput;
+
+    // D3D11 compute shaders for R32_FLOAT depth extraction, Y-flipped FG depth+MV, fused SR+FG prep, and targeted reactive mask
     ComPtr<ID3D11ComputeShader> depthExtractCs;
     ComPtr<ID3D11ComputeShader> fgFlipCs;
+    ComPtr<ID3D11ComputeShader> depthAndFgPrepCs;
+    ComPtr<ID3D11ComputeShader> reactiveMaskCs;
     ComPtr<ID3D11Buffer> fgFlipCb;
+    ComPtr<ID3D11Buffer> reactiveCb;
+    uint32_t cachedCbW = 0;
+    uint32_t cachedCbH = 0;
 
     ID3D11Texture2D* cachedDepthSrcRaw = nullptr;
     uint32_t cachedDepthW = 0;
@@ -328,14 +455,21 @@ struct SomniumRuntime::Dx11Sidecar
     DXGI_FORMAT cachedMvFmt = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D11ShaderResourceView> cachedMvSrv;
 
+    ID3D11Texture2D* cachedColorSlotRaw = nullptr;
+    ComPtr<ID3D11ShaderResourceView> cachedColorSlotSrv;
+    ID3D11Texture2D* cachedOpaqueSlotRaw = nullptr;
+    ComPtr<ID3D11ShaderResourceView> cachedOpaqueSlotSrv;
+
     SharedSlot colorSlot;
     SharedSlot depthSlot;
     SharedSlot mvSlot;
     SharedSlot opaqueSlot;
+    SharedSlot reactiveSlot;
     SharedSlot outputSlot;
     SharedSlot fgDepthSlot;
     SharedSlot fgMvSlot;
-    SharedSlot hudLessSlot;
+    SharedSlot hudLessSlots[kHudLessRingSize];
+    uint32_t hudLessWriteSlot = 0;
 
     bool initialized = false;
     bool failedPermanently = false;
@@ -356,12 +490,26 @@ struct SomniumRuntime::Dx11Sidecar
 
     void WaitIdle()
     {
+        if (pendingDx12WaitVal > 0 && ctx11_4 && sharedFence11)
+        {
+            ctx11_4->Wait(sharedFence11.Get(), pendingDx12WaitVal);
+            pendingDx12WaitVal = 0;
+            pendingUnityOutput.Reset();
+        }
         if (lastDx12DoneVal > 0)
             WaitDx12FenceCpu(lastDx12DoneVal);
         if (lastCopyBackVal > 0)
             WaitDx12FenceCpu(lastCopyBackVal);
-        if (lastHudLessDx12Val > 0)
-            WaitDx12FenceCpu(lastHudLessDx12Val);
+        // Also drain any pending native DX11 copies touching shared textures (cold path: resize / shutdown only)
+        if (ctx11 && ctx11_4 && sharedFence11 && sharedFence12 && fenceEvent)
+        {
+            const uint64_t drainVal = ++fenceVal;
+            if (SUCCEEDED(ctx11_4->Signal(sharedFence11.Get(), drainVal)))
+            {
+                ctx11->Flush();
+                WaitDx12FenceCpu(drainVal);
+            }
+        }
     }
 
     bool CompileComputeShader(const char* hlsl, const char* sourceName, ComPtr<ID3D11ComputeShader>& outCs)
@@ -414,10 +562,8 @@ struct SomniumRuntime::Dx11Sidecar
         return true;
     }
 
-    bool EnsureFgFlipResources()
+    bool EnsureFgFlipConstantBuffer()
     {
-        if (!CompileComputeShader(kFgFlipHlsl, "somnium_fg_flip.hlsl", fgFlipCs))
-            return false;
         if (!fgFlipCb)
         {
             D3D11_BUFFER_DESC cbDesc{};
@@ -431,7 +577,132 @@ struct SomniumRuntime::Dx11Sidecar
                 LogError("Dx11Sidecar: CreateBuffer(fgFlipCb) failed hr=0x%08X", static_cast<unsigned>(hr));
                 return false;
             }
+            cachedCbW = 0;
+            cachedCbH = 0;
         }
+        return true;
+    }
+
+    bool UpdateFgFlipCb(uint32_t w, uint32_t h)
+    {
+        if (cachedCbW == w && cachedCbH == h)
+            return true;
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx11->Map(fgFlipCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData)
+            return false;
+        auto* params = static_cast<FgFlipCbData*>(mapped.pData);
+        params->renderW = w;
+        params->renderH = h;
+        params->pad0 = 0;
+        params->pad1 = 0;
+        ctx11->Unmap(fgFlipCb.Get(), 0);
+        cachedCbW = w;
+        cachedCbH = h;
+        return true;
+    }
+
+    bool EnsureFgFlipResources()
+    {
+        return CompileComputeShader(kFgFlipHlsl, "somnium_fg_flip.hlsl", fgFlipCs) && EnsureFgFlipConstantBuffer();
+    }
+
+    bool EnsureDepthAndFgPrepResources()
+    {
+        return CompileComputeShader(kDepthAndFgPrepHlsl, "somnium_depth_fg_prep.hlsl", depthAndFgPrepCs) && EnsureFgFlipConstantBuffer();
+    }
+
+    bool EnsureReactiveResources()
+    {
+        if (!CompileComputeShader(kReactiveMaskHlsl, "somnium_reactive_mask.hlsl", reactiveMaskCs))
+            return false;
+        if (!reactiveCb)
+        {
+            D3D11_BUFFER_DESC cbDesc{};
+            cbDesc.ByteWidth = sizeof(ReactiveCbData);
+            cbDesc.Usage = D3D11_USAGE_DYNAMIC;
+            cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            HRESULT hr = dev11->CreateBuffer(&cbDesc, nullptr, &reactiveCb);
+            if (FAILED(hr) || !reactiveCb)
+            {
+                LogError("Dx11Sidecar: CreateBuffer(reactiveCb) failed hr=0x%08X", static_cast<unsigned>(hr));
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool EnsureSlotSrv(ID3D11Texture2D* tex, DXGI_FORMAT fmt, ID3D11Texture2D*& cachedRaw, ComPtr<ID3D11ShaderResourceView>& cachedSrv, const char* label)
+    {
+        if (cachedRaw == tex && cachedSrv)
+            return true;
+        cachedSrv.Reset();
+        cachedRaw = nullptr;
+        if (!tex)
+            return false;
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = fmt;
+        srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Texture2D.MostDetailedMip = 0;
+        srvDesc.Texture2D.MipLevels = 1;
+        HRESULT hr = dev11->CreateShaderResourceView(tex, &srvDesc, &cachedSrv);
+        if (FAILED(hr) || !cachedSrv)
+        {
+            LogError("Dx11Sidecar: CreateShaderResourceView(%s fmt=%u) failed hr=0x%08X",
+                label, static_cast<unsigned>(fmt), static_cast<unsigned>(hr));
+            return false;
+        }
+        cachedRaw = tex;
+        return true;
+    }
+
+    bool BuildReactiveMask(
+        uint32_t renderW,
+        uint32_t renderH,
+        bool globalAutoReactive,
+        const uint32_t* rects4xN,
+        uint32_t rectCount)
+    {
+        if (!EnsureReactiveResources() || !reactiveSlot.uav11 || !colorSlot.tex11 || !opaqueSlot.tex11)
+            return false;
+        if (!EnsureSlotSrv(colorSlot.tex11.Get(), colorSlot.format, cachedColorSlotRaw, cachedColorSlotSrv, "colorSlot") ||
+            !EnsureSlotSrv(opaqueSlot.tex11.Get(), opaqueSlot.format, cachedOpaqueSlotRaw, cachedOpaqueSlotSrv, "opaqueSlot"))
+        {
+            return false;
+        }
+
+        const uint32_t activeW = std::min<uint32_t>(renderW, std::min<uint32_t>(colorSlot.width, opaqueSlot.width));
+        const uint32_t activeH = std::min<uint32_t>(renderH, std::min<uint32_t>(colorSlot.height, opaqueSlot.height));
+        if (activeW == 0 || activeH == 0)
+            return false;
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(ctx11->Map(reactiveCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData)
+            return false;
+        auto* cb = static_cast<ReactiveCbData*>(mapped.pData);
+        std::memset(cb, 0, sizeof(ReactiveCbData));
+        cb->renderW = activeW;
+        cb->renderH = activeH;
+        cb->globalAutoReactive = globalAutoReactive ? 1u : 0u;
+        const uint32_t clampedCount = std::min<uint32_t>(rectCount, SomniumRuntime::kMaxNameplateRects);
+        cb->rectCount = clampedCount;
+        if (clampedCount > 0 && rects4xN)
+        {
+            std::memcpy(cb->rects, rects4xN, clampedCount * 4 * sizeof(uint32_t));
+        }
+        ctx11->Unmap(reactiveCb.Get(), 0);
+
+        ScopedDx11ComputeState saved(ctx11.Get());
+        ID3D11Buffer* cbs[1] = { reactiveCb.Get() };
+        ID3D11ShaderResourceView* srvs[2] = { cachedColorSlotSrv.Get(), cachedOpaqueSlotSrv.Get() };
+        ID3D11UnorderedAccessView* uavs[1] = { reactiveSlot.uav11.Get() };
+        ctx11->CSSetShader(reactiveMaskCs.Get(), nullptr, 0);
+        ctx11->CSSetConstantBuffers(0, 1, cbs);
+        ctx11->CSSetShaderResources(0, 2, srvs);
+        ctx11->CSSetUnorderedAccessViews(0, 1, uavs, nullptr);
+
+        ctx11->Dispatch((activeW + 7u) / 8u, (activeH + 7u) / 8u, 1);
         return true;
     }
 
@@ -506,7 +777,7 @@ struct SomniumRuntime::Dx11Sidecar
     {
         const uint32_t copyW = (renderW > 0 && renderW < srcDesc.Width) ? renderW : srcDesc.Width;
         const uint32_t copyH = (renderH > 0 && renderH < srcDesc.Height) ? renderH : srcDesc.Height;
-        if (copyW < srcDesc.Width || copyH < srcDesc.Height)
+        if (copyW < srcDesc.Width || copyH < srcDesc.Height || srcDesc.ArraySize > 1)
         {
             D3D11_BOX box{ 0, 0, 0, copyW, copyH, 1 };
             ctx11->CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, &box);
@@ -562,15 +833,8 @@ struct SomniumRuntime::Dx11Sidecar
         if (flipW == 0 || flipH == 0)
             return false;
 
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(ctx11->Map(fgFlipCb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData)
+        if (!UpdateFgFlipCb(flipW, flipH))
             return false;
-        auto* params = static_cast<FgFlipCbData*>(mapped.pData);
-        params->renderW = flipW;
-        params->renderH = flipH;
-        params->pad0 = 0;
-        params->pad1 = 0;
-        ctx11->Unmap(fgFlipCb.Get(), 0);
 
         ScopedDx11ComputeState saved(ctx11.Get());
         ID3D11Buffer* cbs[1] = { fgFlipCb.Get() };
@@ -585,26 +849,76 @@ struct SomniumRuntime::Dx11Sidecar
         return true;
     }
 
+    bool ExtractDepthAndFlipForFg(
+        ID3D11Texture2D* srcDepth,
+        const D3D11_TEXTURE2D_DESC& depthDesc,
+        ID3D11Texture2D* srcMv,
+        const D3D11_TEXTURE2D_DESC& mvDesc,
+        uint32_t renderW,
+        uint32_t renderH)
+    {
+        if (!EnsureDepthAndFgPrepResources() || !depthSlot.uav11 || !fgDepthSlot.uav11 || !fgMvSlot.uav11)
+            return false;
+        if (!EnsureDepthSrv(srcDepth, depthDesc) || !EnsureMvSrv(srcMv, mvDesc))
+            return false;
+
+        const uint32_t activeW = std::min<uint32_t>(renderW, std::min<uint32_t>(depthDesc.Width, mvDesc.Width));
+        const uint32_t activeH = std::min<uint32_t>(renderH, std::min<uint32_t>(depthDesc.Height, mvDesc.Height));
+        if (activeW == 0 || activeH == 0)
+            return false;
+
+        if (!UpdateFgFlipCb(activeW, activeH))
+            return false;
+
+        ScopedDx11ComputeState saved(ctx11.Get());
+        ID3D11Buffer* cbs[1] = { fgFlipCb.Get() };
+        ID3D11ShaderResourceView* srvs[2] = { cachedDepthSrv.Get(), cachedMvSrv.Get() };
+        ID3D11UnorderedAccessView* uavs[3] = { depthSlot.uav11.Get(), fgDepthSlot.uav11.Get(), fgMvSlot.uav11.Get() };
+        ctx11->CSSetShader(depthAndFgPrepCs.Get(), nullptr, 0);
+        ctx11->CSSetConstantBuffers(0, 1, cbs);
+        ctx11->CSSetShaderResources(0, 2, srvs);
+        ctx11->CSSetUnorderedAccessViews(0, 3, uavs, nullptr);
+
+        ctx11->Dispatch((activeW + 7u) / 8u, (activeH + 7u) / 8u, 1);
+        return true;
+    }
+
     void Shutdown()
     {
         WaitIdle();
+        cachedOpaqueSlotSrv.Reset();
+        cachedOpaqueSlotRaw = nullptr;
+        cachedColorSlotSrv.Reset();
+        cachedColorSlotRaw = nullptr;
         cachedMvSrv.Reset();
         cachedMvSrcRaw = nullptr;
         cachedDepthSrv.Reset();
         cachedDepthSrcRaw = nullptr;
+        reactiveCb.Reset();
+        reactiveMaskCs.Reset();
         fgFlipCb.Reset();
+        cachedCbW = cachedCbH = 0;
+        depthAndFgPrepCs.Reset();
         fgFlipCs.Reset();
         depthExtractCs.Reset();
-        hudLessSlot.Reset();
+        for (uint32_t i = 0; i < kHudLessRingSize; ++i)
+            hudLessSlots[i].Reset();
+        hudLessWriteSlot = 0;
         fgMvSlot.Reset();
         fgDepthSlot.Reset();
+        reactiveSlot.Reset();
         colorSlot.Reset();
         depthSlot.Reset();
         mvSlot.Reset();
         opaqueSlot.Reset();
         outputSlot.Reset();
         cmdList.Reset();
-        cmdAlloc.Reset();
+        for (uint32_t i = 0; i < kCmdRingSize; ++i)
+        {
+            cmdAllocs[i].Reset();
+            cmdFenceVals[i] = 0;
+        }
+        cmdRingSlot = 0;
         sharedFence11.Reset();
         sharedFence12.Reset();
         if (fenceEvent)
@@ -728,12 +1042,21 @@ bool SomniumRuntime::EnsureDx11SidecarReady(ID3D11Device* dev11, ID3D11DeviceCon
         return false;
     }
 
-    hr = s->dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s->cmdAlloc));
-    if (SUCCEEDED(hr))
-        hr = s->dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s->cmdAlloc.Get(), nullptr, IID_PPV_ARGS(&s->cmdList));
+    for (uint32_t i = 0; i < Dx11Sidecar::kCmdRingSize; ++i)
+    {
+        hr = s->dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s->cmdAllocs[i]));
+        if (FAILED(hr) || !s->cmdAllocs[i])
+        {
+            LogError("Dx11Sidecar: CreateCommandAllocator[%u] failed hr=0x%08X", i, static_cast<unsigned>(hr));
+            s->failedPermanently = true;
+            return false;
+        }
+        s->cmdFenceVals[i] = 0;
+    }
+    hr = s->dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s->cmdAllocs[0].Get(), nullptr, IID_PPV_ARGS(&s->cmdList));
     if (FAILED(hr) || !s->cmdList)
     {
-        LogError("Dx11Sidecar: CreateCommandAllocator/List failed hr=0x%08X", static_cast<unsigned>(hr));
+        LogError("Dx11Sidecar: CreateCommandList failed hr=0x%08X", static_cast<unsigned>(hr));
         s->failedPermanently = true;
         return false;
     }
@@ -816,6 +1139,7 @@ void SomniumRuntime::ShutdownDx11Sidecar()
 {
     if (dx11Sidecar_)
     {
+        frameGen_.ClearExternalHudLessResource();
         dx11Sidecar_->Shutdown();
         delete dx11Sidecar_;
         dx11Sidecar_ = nullptr;
@@ -841,41 +1165,53 @@ int32_t SomniumRuntime::SubmitHudLessViaDx11SidecarLocked(
 
     const DXGI_FORMAT hlFmt = ResolveSharedConcreteFormat(hlDesc.Format, false);
 
-    // Ensure previous frame's DX12 copy from hudLessSlot completed before DX11 overwrites it
-    s->WaitDx12FenceCpu(s->lastHudLessDx12Val);
-
-    if (!s->hudLessSlot.Matches(copyW, copyH, hlFmt, D3D12_RESOURCE_FLAG_NONE))
+    bool allHudLessMatch = true;
+    for (uint32_t i = 0; i < Dx11Sidecar::kHudLessRingSize; ++i)
     {
-        s->WaitIdle();
-        if (!s->hudLessSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), copyW, copyH, hlFmt, D3D12_RESOURCE_FLAG_NONE, false, "hudLess"))
-            return -4;
+        if (!s->hudLessSlots[i].Matches(copyW, copyH, hlFmt, D3D12_RESOURCE_FLAG_NONE))
+        {
+            allHudLessMatch = false;
+            break;
+        }
     }
 
-    // 1. Native DX11 copies Unity's right-side-up _hudLessSrgbRt -> shared R8G8B8A8_UNORM slot
+    if (!allHudLessMatch)
+    {
+        frameGen_.ClearExternalHudLessResource();
+        s->WaitIdle();
+        for (uint32_t i = 0; i < Dx11Sidecar::kHudLessRingSize; ++i)
+            s->hudLessSlots[i].Reset();
+        s->hudLessWriteSlot = 0;
+        for (uint32_t i = 0; i < Dx11Sidecar::kHudLessRingSize; ++i)
+        {
+            if (!s->hudLessSlots[i].Ensure(s->dev12.Get(), s->dev11_5.Get(), copyW, copyH, hlFmt, D3D12_RESOURCE_FLAG_NONE, false, "hudLess"))
+            {
+                for (uint32_t j = 0; j <= i; ++j)
+                    s->hudLessSlots[j].Reset();
+                return -4;
+            }
+        }
+    }
+
+    const uint32_t writeSlot = s->hudLessWriteSlot;
+    s->hudLessWriteSlot = (s->hudLessWriteSlot + 1) % Dx11Sidecar::kHudLessRingSize;
+    SharedSlot& target = s->hudLessSlots[writeSlot];
+
+    // Zero-copy cross-API handoff: ONLY a single native DX11 GPU copy into our 4-slot shared ring!
+    // NO CPU wait, NO mid-frame ctx11->Flush(), NO DX12 CommandList / CopyTextureRegion!
+    // SomniumSwapChainProxy::PresentInternal later signals bbFence11_ on this exact ctx11 and
+    // queue12->Wait(bbFence12_) strictly orders DX11 -> DX12 before FSR 3 FG reads target.res12.
     if (copyW == hlDesc.Width && copyH == hlDesc.Height)
     {
-        s->ctx11->CopyResource(s->hudLessSlot.tex11.Get(), unityHudLess);
+        s->ctx11->CopyResource(target.tex11.Get(), unityHudLess);
     }
     else
     {
         D3D11_BOX srcBox{ 0, 0, 0, copyW, copyH, 1 };
-        s->ctx11->CopySubresourceRegion(s->hudLessSlot.tex11.Get(), 0, 0, 0, 0, unityHudLess, 0, &srcBox);
+        s->ctx11->CopySubresourceRegion(target.tex11.Get(), 0, 0, 0, 0, unityHudLess, 0, &srcBox);
     }
 
-    const uint64_t hlReadyVal = ++s->fenceVal;
-    if (FAILED(s->ctx11_4->Signal(s->sharedFence11.Get(), hlReadyVal)))
-        return -4;
-    s->ctx11->Flush();
-
-    // 2. Sidecar DX12 waits for DX11 copy, then copies into FsrFrameGenEngine's 4-slot hudLessCopies_ ring
-    s->queue12->Wait(s->sharedFence12.Get(), hlReadyVal);
-    const bool ok = frameGen_.SubmitHudLessColorFromD3D12(frameId, s->hudLessSlot.res12.Get(), copyW, copyH);
-
-    const uint64_t hlDoneVal = ++s->fenceVal;
-    if (SUCCEEDED(s->queue12->Signal(s->sharedFence12.Get(), hlDoneVal)))
-    {
-        s->lastHudLessDx12Val = hlDoneVal;
-    }
+    const bool ok = frameGen_.RegisterExternalHudLessResource(frameId, target.res12.Get(), copyW, copyH, hlFmt);
     return ok ? 0 : -4;
 }
 
@@ -896,6 +1232,42 @@ int32_t SomniumRuntime::SubmitHudLessViaDx11Sidecar(uint64_t frameId, void* hudL
             return -5;
     }
     return SubmitHudLessViaDx11SidecarLocked(frameId, unityHudLess, width, height);
+}
+
+int32_t SomniumRuntime::SetNameplateRects(const uint32_t* rects4xN, uint32_t count)
+{
+    std::lock_guard<std::mutex> lock(nameplateMutex_);
+    if (!rects4xN || count == 0)
+    {
+        nameplateRectCount_ = 0;
+        return 0;
+    }
+    const uint32_t clamped = std::min<uint32_t>(count, kMaxNameplateRects);
+    std::memcpy(nameplateRects_, rects4xN, clamped * 4 * sizeof(uint32_t));
+    nameplateRectCount_ = clamped;
+    return 0;
+}
+
+int32_t SomniumRuntime::FinishUpscale()
+{
+    std::lock_guard<std::mutex> lock(submitMutex_);
+    auto* s = dx11Sidecar_;
+    if (!s || !s->initialized || s->failedPermanently)
+        return 0;
+
+    if (s->pendingDx12WaitVal > 0)
+    {
+        s->ctx11_4->Wait(s->sharedFence11.Get(), s->pendingDx12WaitVal);
+        if (s->pendingUnityOutput && s->outputSlot.tex11)
+        {
+            s->ctx11->CopySubresourceRegion(
+                s->pendingUnityOutput.Get(), 0, 0, 0, 0,
+                s->outputSlot.tex11.Get(), 0, nullptr);
+        }
+        s->pendingDx12WaitVal = 0;
+        s->pendingUnityOutput.Reset();
+    }
+    return 0;
 }
 
 int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* submission)
@@ -943,16 +1315,30 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
         return -5;
     }
 
-    const bool wantAutoReactive =
+    uint32_t localNameplateRects[kMaxNameplateRects * 4]{};
+    uint32_t localNameplateCount = 0;
+    {
+        std::lock_guard<std::mutex> npLock(nameplateMutex_);
+        localNameplateCount = nameplateRectCount_;
+        if (localNameplateCount > 0)
+            std::memcpy(localNameplateRects, nameplateRects_, localNameplateCount * 4 * sizeof(uint32_t));
+    }
+
+    const bool wantGlobalAutoReactive =
         wantUpscale &&
         ((submission->flags & SOMNIUM_FRAME_ENABLE_AUTO_REACTIVE) != 0) &&
         unityOpaque != nullptr;
+    const bool wantReactiveMask =
+        wantUpscale &&
+        unityOpaque != nullptr &&
+        (wantGlobalAutoReactive || localNameplateCount > 0);
 
     bool upscalePrepared = false;
     bool upscaleFailed = false;
     if (wantUpscale)
     {
-        if (upscaler_.PrepareForDispatch(*submission, wantAutoReactive))
+        // Sidecar builds reactiveSlot directly on DX11 (no need for FsrUpscalerEngine's internal reactiveMask_)
+        if (upscaler_.PrepareForDispatch(*submission, /*wantAutoReactive=*/false))
         {
             upscalePrepared = true;
         }
@@ -979,36 +1365,66 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     {
         unityColor->GetDesc(&colorDesc);
         unityOutput->GetDesc(&outDesc);
-        if (wantAutoReactive)
+        if (wantReactiveMask)
             unityOpaque->GetDesc(&opaqueDesc);
     }
 
     const DXGI_FORMAT colorFmt = upscalePrepared ? ResolveSharedConcreteFormat(colorDesc.Format, false) : DXGI_FORMAT_UNKNOWN;
     const DXGI_FORMAT mvFmt = ResolveSharedConcreteFormat(mvDesc.Format, true);
     const DXGI_FORMAT outFmt = upscalePrepared ? ResolveSharedConcreteFormat(outDesc.Format, false) : DXGI_FORMAT_UNKNOWN;
-    const DXGI_FORMAT opaqueFmt = wantAutoReactive ? ResolveSharedConcreteFormat(opaqueDesc.Format, false) : DXGI_FORMAT_UNKNOWN;
+    const DXGI_FORMAT opaqueFmt = wantReactiveMask ? ResolveSharedConcreteFormat(opaqueDesc.Format, false) : DXGI_FORMAT_UNKNOWN;
     const bool depthNeedsCs = NeedsDepthShaderExtract(depthDesc.Format);
-    const D3D12_RESOURCE_FLAGS depthFlags = depthNeedsCs ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+    const bool needDepthUav = depthNeedsCs || fgPrepared;
+    const D3D12_RESOURCE_FLAGS depthFlags = needDepthUav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
+    const uint32_t activeColorW = upscalePrepared
+        ? ((submission->renderWidth > 0 && submission->renderWidth < colorDesc.Width) ? submission->renderWidth : colorDesc.Width)
+        : 0;
+    const uint32_t activeColorH = upscalePrepared
+        ? ((submission->renderHeight > 0 && submission->renderHeight < colorDesc.Height) ? submission->renderHeight : colorDesc.Height)
+        : 0;
+    const uint32_t activeDepthW = (submission->renderWidth > 0 && submission->renderWidth < depthDesc.Width) ? submission->renderWidth : depthDesc.Width;
+    const uint32_t activeDepthH = (submission->renderHeight > 0 && submission->renderHeight < depthDesc.Height) ? submission->renderHeight : depthDesc.Height;
+    const uint32_t activeMvW = (submission->renderWidth > 0 && submission->renderWidth < mvDesc.Width) ? submission->renderWidth : mvDesc.Width;
+    const uint32_t activeMvH = (submission->renderHeight > 0 && submission->renderHeight < mvDesc.Height) ? submission->renderHeight : mvDesc.Height;
+    const uint32_t activeOpaqueW = wantReactiveMask
+        ? ((submission->renderWidth > 0 && submission->renderWidth < opaqueDesc.Width) ? submission->renderWidth : opaqueDesc.Width)
+        : 0;
+    const uint32_t activeOpaqueH = wantReactiveMask
+        ? ((submission->renderHeight > 0 && submission->renderHeight < opaqueDesc.Height) ? submission->renderHeight : opaqueDesc.Height)
+        : 0;
+    const uint32_t activeFgW = std::min<uint32_t>(activeDepthW, activeMvW);
+    const uint32_t activeFgH = std::min<uint32_t>(activeDepthH, activeMvH);
 
-    // Strictly wait for previous frame's DX12 submit to finish on GPU BEFORE touching shared buffers or cmdAlloc
-    // (pipelined 1-in-flight: near-0ms wait while guaranteeing FFX internal rings can never wrap or race!).
-    s->WaitDx12FenceCpu(s->lastDx12DoneVal);
+    // Guard: if previous frame used deferred copyback and skipped AfterPostProcess, wait on GPU before touching shared slots!
+    if (s->pendingDx12WaitVal > 0)
+    {
+        s->ctx11_4->Wait(s->sharedFence11.Get(), s->pendingDx12WaitVal);
+        s->pendingDx12WaitVal = 0;
+        s->pendingUnityOutput.Reset();
+    }
+
+    // 3-slot pipelined CommandAllocator ring: CPU waits only for 3 frames ago (0.00ms at steady state!),
+    // preserving full CPU/GPU overlap while GPU-side ctx11_4->Wait(sharedFence11, dx12DoneVal) strictly
+    // orders every shared texture access on the GPU without stalling Unity's RenderThread!
+    const uint32_t cmdSlot = s->cmdRingSlot;
+    s->WaitDx12FenceCpu(s->cmdFenceVals[cmdSlot]);
 
     bool needResizeWait = false;
     if (upscalePrepared)
     {
         needResizeWait =
-            !s->colorSlot.Matches(colorDesc.Width, colorDesc.Height, colorFmt, D3D12_RESOURCE_FLAG_NONE) ||
-            !s->depthSlot.Matches(depthDesc.Width, depthDesc.Height, DXGI_FORMAT_R32_FLOAT, depthFlags) ||
-            !s->mvSlot.Matches(mvDesc.Width, mvDesc.Height, mvFmt, D3D12_RESOURCE_FLAG_NONE) ||
+            !s->colorSlot.Matches(activeColorW, activeColorH, colorFmt, D3D12_RESOURCE_FLAG_NONE) ||
+            !s->depthSlot.Matches(activeDepthW, activeDepthH, DXGI_FORMAT_R32_FLOAT, depthFlags) ||
+            !s->mvSlot.Matches(activeMvW, activeMvH, mvFmt, D3D12_RESOURCE_FLAG_NONE) ||
             !s->outputSlot.Matches(outDesc.Width, outDesc.Height, outFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-            (wantAutoReactive && !s->opaqueSlot.Matches(opaqueDesc.Width, opaqueDesc.Height, opaqueFmt, D3D12_RESOURCE_FLAG_NONE));
+            (wantReactiveMask && !s->opaqueSlot.Matches(activeOpaqueW, activeOpaqueH, opaqueFmt, D3D12_RESOURCE_FLAG_NONE)) ||
+            (wantReactiveMask && !s->reactiveSlot.Matches(activeColorW, activeColorH, DXGI_FORMAT_R8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
     }
     if (fgPrepared)
     {
         needResizeWait = needResizeWait ||
-            !s->fgDepthSlot.Matches(depthDesc.Width, depthDesc.Height, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-            !s->fgMvSlot.Matches(mvDesc.Width, mvDesc.Height, mvFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            !s->fgDepthSlot.Matches(activeFgW, activeFgH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+            !s->fgMvSlot.Matches(activeFgW, activeFgH, mvFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     }
     if (needResizeWait)
     {
@@ -1017,9 +1433,9 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
 
     if (upscalePrepared)
     {
-        if (!s->colorSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), colorDesc.Width, colorDesc.Height, colorFmt, D3D12_RESOURCE_FLAG_NONE, false, "color") ||
-            !s->depthSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), depthDesc.Width, depthDesc.Height, DXGI_FORMAT_R32_FLOAT, depthFlags, depthNeedsCs, "depth") ||
-            !s->mvSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), mvDesc.Width, mvDesc.Height, mvFmt, D3D12_RESOURCE_FLAG_NONE, false, "mv") ||
+        if (!s->colorSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), activeColorW, activeColorH, colorFmt, D3D12_RESOURCE_FLAG_NONE, false, "color") ||
+            !s->depthSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), activeDepthW, activeDepthH, DXGI_FORMAT_R32_FLOAT, depthFlags, needDepthUav, "depth") ||
+            !s->mvSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), activeMvW, activeMvH, mvFmt, D3D12_RESOURCE_FLAG_NONE, false, "mv") ||
             !s->outputSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), outDesc.Width, outDesc.Height, outFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, false, "output"))
         {
             upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
@@ -1029,28 +1445,36 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     }
 
     bool useOpaque = false;
-    if (upscalePrepared && wantAutoReactive)
+    bool reactiveSlotReady = false;
+    if (upscalePrepared && wantReactiveMask)
     {
         useOpaque = s->opaqueSlot.Ensure(
             s->dev12.Get(), s->dev11_5.Get(),
-            opaqueDesc.Width, opaqueDesc.Height, opaqueFmt,
+            activeOpaqueW, activeOpaqueH, opaqueFmt,
             D3D12_RESOURCE_FLAG_NONE, false, "opaque");
+        if (useOpaque)
+        {
+            reactiveSlotReady = s->reactiveSlot.Ensure(
+                s->dev12.Get(), s->dev11_5.Get(),
+                activeColorW, activeColorH, DXGI_FORMAT_R8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, "reactive");
+        }
     }
 
     bool fgSlotsReady = false;
     if (fgPrepared)
     {
         fgSlotsReady =
-            s->fgDepthSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), depthDesc.Width, depthDesc.Height, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, "fgDepth") &&
-            s->fgMvSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), mvDesc.Width, mvDesc.Height, mvFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, "fgMv");
+            s->fgDepthSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), activeFgW, activeFgH, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, "fgDepth") &&
+            s->fgMvSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), activeFgW, activeFgH, mvFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true, "fgMv");
     }
 
     if (!s->loggedFirstDescs && upscalePrepared)
     {
         s->loggedFirstDescs = true;
-        LogInfo("Dx11Sidecar shared resources ready: color=%ux%u(fmt=%u->%u) depth=%ux%u(fmt=%u->R32F,cs=%d) mv=%ux%u(fmt=%u->%u) output=%ux%u(fmt=%u->%u) opaque=%d fgFlip=%d",
+        LogInfo("Dx11Sidecar shared resources ready: color=%ux%u(fmt=%u->%u) depth=%ux%u->%ux%u(fmt=%u->R32F,cs=%d) mv=%ux%u(fmt=%u->%u) output=%ux%u(fmt=%u->%u) opaque=%d fgFlip=%d",
             colorDesc.Width, colorDesc.Height, static_cast<unsigned>(colorDesc.Format), static_cast<unsigned>(colorFmt),
-            depthDesc.Width, depthDesc.Height, static_cast<unsigned>(depthDesc.Format), depthNeedsCs ? 1 : 0,
+            depthDesc.Width, depthDesc.Height, activeDepthW, activeDepthH, static_cast<unsigned>(depthDesc.Format), depthNeedsCs ? 1 : 0,
             mvDesc.Width, mvDesc.Height, static_cast<unsigned>(mvDesc.Format), static_cast<unsigned>(mvFmt),
             outDesc.Width, outDesc.Height, static_cast<unsigned>(outDesc.Format), static_cast<unsigned>(outFmt),
             useOpaque ? 1 : 0, fgSlotsReady ? 1 : 0);
@@ -1060,23 +1484,60 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&t0);
 
-    // 1. Native DX11 -> Shared Textures (only active [0..renderW, 0..renderH] subrect for SR + Y-flipped for FG!)
+    // 1. Native DX11 -> Shared Textures (only active [0..renderW, 0..renderH] subrect; fused single CS for SR+FG!)
+    bool fgInputsReady = false;
+    bool builtReactiveMask = false;
     if (upscalePrepared)
     {
         s->CopyRenderRect(s->colorSlot.tex11.Get(), unityColor, colorDesc, submission->renderWidth, submission->renderHeight);
         s->CopyRenderRect(s->mvSlot.tex11.Get(), unityMv, mvDesc, submission->renderWidth, submission->renderHeight);
         if (useOpaque)
-            s->CopyRenderRect(s->opaqueSlot.tex11.Get(), unityOpaque, opaqueDesc, submission->renderWidth, submission->renderHeight);
-        if (!s->CopyOrExtractDepth(unityDepth, depthDesc, submission->renderWidth, submission->renderHeight))
         {
-            upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-            lastErrorCode_.store(-4, std::memory_order_relaxed);
-            return -4;
+            s->CopyRenderRect(s->opaqueSlot.tex11.Get(), unityOpaque, opaqueDesc, submission->renderWidth, submission->renderHeight);
+            if (reactiveSlotReady)
+            {
+                builtReactiveMask = s->BuildReactiveMask(
+                    submission->renderWidth,
+                    submission->renderHeight,
+                    wantGlobalAutoReactive,
+                    localNameplateRects,
+                    localNameplateCount);
+            }
+        }
+
+        if (fgPrepared && fgSlotsReady && activeFgW == activeDepthW && activeFgH == activeDepthH)
+        {
+            // Fused single CS dispatch: reads R32G8X24 depth & MV ONCE and writes srDepth + fgDepth + fgMv!
+            if (s->ExtractDepthAndFlipForFg(unityDepth, depthDesc, unityMv, mvDesc, submission->renderWidth, submission->renderHeight))
+            {
+                fgInputsReady = true;
+            }
+            else
+            {
+                if (!s->CopyOrExtractDepth(unityDepth, depthDesc, submission->renderWidth, submission->renderHeight))
+                {
+                    upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
+                    lastErrorCode_.store(-4, std::memory_order_relaxed);
+                    return -4;
+                }
+                fgInputsReady = s->FlipDepthAndMvForFg(unityDepth, depthDesc, unityMv, mvDesc, submission->renderWidth, submission->renderHeight);
+            }
+        }
+        else
+        {
+            if (!s->CopyOrExtractDepth(unityDepth, depthDesc, submission->renderWidth, submission->renderHeight))
+            {
+                upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
+                lastErrorCode_.store(-4, std::memory_order_relaxed);
+                return -4;
+            }
+            if (fgPrepared && fgSlotsReady)
+            {
+                fgInputsReady = s->FlipDepthAndMvForFg(unityDepth, depthDesc, unityMv, mvDesc, submission->renderWidth, submission->renderHeight);
+            }
         }
     }
-
-    bool fgInputsReady = false;
-    if (fgPrepared && fgSlotsReady)
+    else if (fgPrepared && fgSlotsReady)
     {
         fgInputsReady = s->FlipDepthAndMvForFg(
             unityDepth, depthDesc,
@@ -1108,10 +1569,10 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     // 2. Sidecar DX12 waits on GPU for DX11 copy/flip, then runs FSR Upscaler + FSR 3 FG PrepareV2!
     s->queue12->Wait(s->sharedFence12.Get(), dx11ReadyVal);
 
-    s->cmdAlloc->Reset();
-    s->cmdList->Reset(s->cmdAlloc.Get(), nullptr);
+    s->cmdAllocs[cmdSlot]->Reset();
+    s->cmdList->Reset(s->cmdAllocs[cmdSlot].Get(), nullptr);
 
-    D3D12_RESOURCE_BARRIER preBarriers[8]{};
+    D3D12_RESOURCE_BARRIER preBarriers[10]{};
     UINT preCount = 0;
     auto pushBarrier = [&](ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
         if (!r) return;
@@ -1129,8 +1590,8 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
         pushBarrier(s->depthSlot.res12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         pushBarrier(s->mvSlot.res12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         pushBarrier(s->outputSlot.res12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (useOpaque)
-            pushBarrier(s->opaqueSlot.res12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (builtReactiveMask)
+            pushBarrier(s->reactiveSlot.res12.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
     if (fgInputsReady)
     {
@@ -1150,7 +1611,8 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
             s->depthSlot.res12.Get(),
             s->mvSlot.res12.Get(),
             s->outputSlot.res12.Get(),
-            useOpaque ? s->opaqueSlot.res12.Get() : nullptr);
+            nullptr,
+            builtReactiveMask ? s->reactiveSlot.res12.Get() : nullptr);
     }
 
     bool fgRecorded = false;
@@ -1179,7 +1641,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
 
     if (preCount > 0)
     {
-        D3D12_RESOURCE_BARRIER postBarriers[8]{};
+        D3D12_RESOURCE_BARRIER postBarriers[10]{};
         for (UINT i = 0; i < preCount; ++i)
         {
             postBarriers[i] = preBarriers[i];
@@ -1217,28 +1679,44 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
         return -4;
     }
     s->lastDx12DoneVal = dx12DoneVal;
+    s->cmdFenceVals[cmdSlot] = dx12DoneVal;
+    s->cmdRingSlot = (cmdSlot + 1) % Dx11Sidecar::kCmdRingSize;
 
     if (fgPrepared)
     {
         frameGen_.EndPrepareFrame(submission->frameId, targetFgFrameId, fgRecorded);
     }
 
-    // 3. Native DX11 waits on GPU for DX12 FSR, then copies shared output -> Unity output RT!
-    if (upscaleRecorded)
+    // 3. Complete DX11 Wait + CopyBack now, OR defer until AfterPostProcess (SOMNIUM_FRAME_DEFER_COPYBACK)
+    // so DX12 FSR SR + FG PrepareV2 execute IN PARALLEL with DX11 HDRP Exposure/ColorGrading/LUT!
+    const bool deferCopyBack = ((submission->flags & SOMNIUM_FRAME_DEFER_COPYBACK) != 0) && !forceSyncGpu_;
+    if (deferCopyBack)
+    {
+        s->pendingDx12WaitVal = dx12DoneVal;
+        s->pendingUnityOutput = upscaleRecorded ? unityOutput : nullptr;
+    }
+    else
     {
         s->ctx11_4->Wait(s->sharedFence11.Get(), dx12DoneVal);
-        s->ctx11->CopyResource(unityOutput, s->outputSlot.tex11.Get());
-
-        const uint64_t copyBackVal = ++s->fenceVal;
-        s->ctx11_4->Signal(s->sharedFence11.Get(), copyBackVal);
-        s->lastCopyBackVal = copyBackVal;
-        s->ctx11->Flush();
-
-        if (forceSyncGpu_)
+        if (upscaleRecorded)
         {
-            s->WaitDx12FenceCpu(copyBackVal);
-        }
+            s->ctx11->CopySubresourceRegion(
+                unityOutput, 0, 0, 0, 0,
+                s->outputSlot.tex11.Get(), 0, nullptr);
 
+            if (forceSyncGpu_)
+            {
+                const uint64_t copyBackVal = ++s->fenceVal;
+                s->ctx11_4->Signal(s->sharedFence11.Get(), copyBackVal);
+                s->lastCopyBackVal = copyBackVal;
+                s->ctx11->Flush();
+                s->WaitDx12FenceCpu(copyBackVal);
+            }
+        }
+    }
+
+    if (upscaleRecorded)
+    {
         upscaleDispatchCount_.fetch_add(1, std::memory_order_relaxed);
         QueryPerformanceCounter(&t1);
         float gpuMs = static_cast<float>(static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart));

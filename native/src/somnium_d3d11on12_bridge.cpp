@@ -185,7 +185,7 @@ void SomniumRuntime::LoadNativeConfig(const std::wstring& nativeDir)
     bool useD3D11On12 = false;
     bool enableSwapChainProxy = true;
     bool enableFrameGenSwapChain = true;
-    bool allowTearing = false;
+    bool allowTearing = true;
     bool enableAntiLag2 = true;
     bool enableHudLess = true;
     bool syncGpuEachFrame = false;
@@ -196,7 +196,7 @@ void SomniumRuntime::LoadNativeConfig(const std::wstring& nativeDir)
         useD3D11On12            = GetPrivateProfileIntW(L"SomniumNative", L"UseD3D11On12", 0, iniPath.c_str()) != 0;
         enableSwapChainProxy    = GetPrivateProfileIntW(L"SomniumNative", L"EnableSwapChainProxy", 1, iniPath.c_str()) != 0;
         enableFrameGenSwapChain = GetPrivateProfileIntW(L"SomniumNative", L"EnableFrameGenSwapChain", 1, iniPath.c_str()) != 0;
-        allowTearing            = GetPrivateProfileIntW(L"SomniumNative", L"AllowTearing", 0, iniPath.c_str()) != 0;
+        allowTearing            = GetPrivateProfileIntW(L"SomniumNative", L"AllowTearing", 1, iniPath.c_str()) != 0;
         enableAntiLag2          = GetPrivateProfileIntW(L"SomniumNative", L"EnableAntiLag2", 1, iniPath.c_str()) != 0;
         enableHudLess           = GetPrivateProfileIntW(L"SomniumNative", L"EnableHudLess", 1, iniPath.c_str()) != 0;
         syncGpuEachFrame        = GetPrivateProfileIntW(L"SomniumNative", L"SyncGpuEachFrame", 0, iniPath.c_str()) != 0;

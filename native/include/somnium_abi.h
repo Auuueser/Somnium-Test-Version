@@ -40,14 +40,16 @@ typedef enum SomniumFrameFlags : uint32_t
     SOMNIUM_FRAME_FG_DEBUG_RESET_INDICATOR = 1u << 11,
     SOMNIUM_FRAME_FG_DEBUG_PACING          = 1u << 12,
     SOMNIUM_FRAME_FG_DEBUG_VIEW            = 1u << 13,
-    SOMNIUM_FRAME_PREFER_FSR4              = 1u << 14
+    SOMNIUM_FRAME_PREFER_FSR4              = 1u << 14,
+    SOMNIUM_FRAME_DEFER_COPYBACK           = 1u << 15
 } SomniumFrameFlags;
 
 typedef enum SomniumRenderEventId : int32_t
 {
     SOMNIUM_EVENT_DISPATCH_UPSCALE   = 0x534F0001, // 'SO' + 1: run FSR 3.1 SR + optional FG prepare
     SOMNIUM_EVENT_PREPARE_FRAMEGEN   = 0x534F0002, // 'SO' + 2: attach HUD-less color after HDRP UberPost
-    SOMNIUM_EVENT_SHUTDOWN_RESOURCES = 0x534F0003
+    SOMNIUM_EVENT_SHUTDOWN_RESOURCES = 0x534F0003,
+    SOMNIUM_EVENT_FINISH_UPSCALE     = 0x534F0004  // 'SO' + 4: complete deferred DX11 wait + output copyback
 } SomniumRenderEventId;
 
 typedef struct SomniumFrameSubmission
@@ -137,6 +139,7 @@ SOMNIUM_API int32_t __cdecl Somnium_SubmitFrame(const SomniumFrameSubmission* su
 SOMNIUM_API int32_t __cdecl Somnium_SubmitHudLessColor(uint64_t frameId, void* hudLessD3D11Texture, uint32_t width, uint32_t height);
 SOMNIUM_API int32_t __cdecl Somnium_AntiLag2Update(int32_t enabled, uint32_t maxFps);
 SOMNIUM_API int32_t __cdecl Somnium_SetFrameGenerationState(int32_t enabled, uint32_t debugFlags);
+SOMNIUM_API int32_t __cdecl Somnium_SetNameplateRects(const uint32_t* rects4xN, uint32_t count);
 SOMNIUM_API int32_t __cdecl Somnium_GetLastMessage(char* buffer, uint32_t bufferSize);
 SOMNIUM_API SomniumRenderEventAndDataFunc __cdecl Somnium_GetRenderEventAndDataFunc(void);
 
