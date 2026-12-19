@@ -54,6 +54,8 @@ public sealed class SomniumPlugin : BaseUnityPlugin
     private static void ShutdownRuntime()
     {
         Application.quitting -= ShutdownRuntime;
+        s_overlay?.Dispose();
+        s_overlay = null;
         s_pipeline?.Dispose();
         s_pipeline = null;
         s_native?.Dispose();

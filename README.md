@@ -1,47 +1,88 @@
-# Somnium
+<h1 align="center">Somnium</h1>
 
-为《致命公司》（Lethal Company）引入 **AMD FidelityFX FSR 3.1.x 超分辨率**、**FSR 3 帧生成（支持 HUD-Less 防重影）** 以及 **AMD Radeon Anti-Lag 2 低延迟技术** 的 BepInEx 5 + 原生 D3D11On12/DX12 渲染模组。
+<p align="center"><strong>Lethal Company with FSR 3/4 upscaling, frame generation and AMD Anti-Lag 2 for lower latency.</strong></p>
 
-## 核心特性
+<p align="center">
+  <img alt="版本 1.0.0" src="https://img.shields.io/badge/版本-1.0.0-E35B18?style=flat-square&amp;labelColor=24282C" height="22">
+  <a href="https://store.steampowered.com/app/1966720/Lethal_Company/"><img alt="Lethal Company V81" src="https://img.shields.io/badge/游戏-V81-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
+  <a href="https://github.com/BepInEx/BepInEx"><img alt="BepInEx 5" src="https://img.shields.io/badge/BepInEx-5-526D82?style=flat-square&amp;labelColor=24282C" height="22"></a>
+  <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-526D82?style=flat-square&amp;labelColor=24282C" height="22">
+</p>
 
-- **零反射架构**：采用 `BepInEx.AssemblyPublicizer.MSBuild` 对游戏及 HDRP 程序集（`Assembly-CSharp`、`Unity.RenderPipelines.HighDefinition.Runtime`、`Unity.RenderPipelines.Core.Runtime`）进行编译期公开化，无运行时反射开销。
-- **D3D11On12 + DX12 SwapChain 透明桥接**：
-  - 《致命公司》成品包仅包含 Direct3D 11 着色器变体（强制 `-force-d3d12` 会缺少 HDRP 计算着色器）。
-  - Somnium 通过极薄的 profile 隔离 `d3d11.dll` 引导垫片，在不修改游戏参数的前提下将 Unity 的 D3D11 设备桥接到真实 D3D12 设备与命令队列，同时接管 DXGI SwapChain 接入官方 FSR 3 Frame Generation SwapChain。
-  - 启动原版或未安装 Somnium 的 r2modman profile 时，垫片 100% 透明转发至 `System32\d3d11.dll`。
-- **FSR 3.1.x 超分辨率（Super Resolution）**：
-  - 独立接管局内与终端渲染分辨率（无需依赖 `FixCameraResolution` / `HDLethalCompany`，同时提供 `ExternalModCompatible` 兼容模式向下兼容两者）。
-  - 支持 `Off` / `NativeAA (1.0x)` / `Quality (1.5x)` / `Balanced (1.7x)` / `Performance (2.0x)` / `UltraPerformance (3.0x)` / `Custom`。
-  - 注入 Halton 亚像素投影抖动、AMD 推荐纹理 Mip Bias、基于 `BeforePreRefraction` 不透明帧的 Auto-Reactive Mask（减少雾气/粒子鬼影）、RCAS 锐化与 HDRP 私有 `UberPost` 色调映射。
-- **FSR 3 帧生成（Frame Generation）**：
-  - 支持 **HUD-Less 模式**（传入无 HUD 纯世界画布，保护准星、物品栏、扫描标签清晰无重影）。
-  - 支持异步计算（Async Compute）、主菜单/加载画面自动旁路、以及 AMD 官方 FG 调试视图。
-- **AMD Anti-Lag 2 低延迟**：
-  - 集成官方 `AntiLag2-SDK` (`ffx_antilag2_dx12.h`)：在输入采样前执行 `Update(enabled, maxFps)`、Present 前标记 `MarkEndOfFrameRendering()`、FSR 3 FG `presentCallback` 中精确标注 `SetFrameGenFrameType(isInterpolated)`。
-  - 非 AMD 显卡自动静默降级，不影响 FSR 3 超分与帧生成。
-- **实时热调节与浮窗**：
-  - 软依赖 `LethalConfig`，支持中英文自动适配与局内实时开关/调参。
-  - 默认按 `F10` 开关左上角实时状态与帧率浮窗。
+<p align="center">
+  <a href="https://github.com/Auuueser/Somnium-Test-Version"><img alt="源码 Source" src="https://img.shields.io/badge/源码-Source-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
+  <a href="docs/BUILD.md"><img alt="构建 Build" src="https://img.shields.io/badge/构建-Build-526D82?style=flat-square&amp;labelColor=24282C" height="22"></a>
+  <a href="https://github.com/Auuueser/Somnium-Test-Version/issues"><img alt="反馈 Issues" src="https://img.shields.io/badge/反馈-Issues-C84C2F?style=flat-square&amp;labelColor=24282C" height="22"></a>
+</p>
 
-## 快速构建与部署
+<details>
+<summary><strong>中文</strong></summary>
 
-```powershell
-# 1. 拉取官方 AMD FidelityFX SDK v2.4.0 与 Anti-Lag 2 SDK v2.0.0a（落入 gitignored 的 vendor/）
-.\scripts\Fetch-VendorSdks.ps1
+为《致命公司》提供 FSR 3/4 超分辨率、原生抗锯齿、帧生成和 AMD Anti-Lag 2 低延迟。
 
-# 2. 编译 C++ 原生引擎、d3d11 代理垫片与独立冒烟测试程序
-.\scripts\Build-Native.ps1 -Configuration Release
+### 超分辨率
 
-# 3. 编译 C# 核心库、BepInEx 插件并运行单元测试
-dotnet build Somnium.sln -c Release
-dotnet test tests\Somnium.Core.Tests\Somnium.Core.Tests.csproj -c Release
+<img width="100%" src="assets/readme/v1.0.0/zh/super-resolution.webp" alt="远景电线放大 3 倍，原版与 FSR 4 质量模式对比">
 
-# 4. 运行独立原生冒烟测试（验证本机 GPU 上的 D3D11On12 + FSR3 SR + FSR3 FG + Anti-Lag 2）
-.\artifacts\native\Release\Somnium.NativeSmoke.exe
+### 原生抗锯齿
 
-# 5. 部署到 r2modman test5 测试环境（含 profile 隔离的 d3d11.dll 垫片）
-.\scripts\Deploy-Somnium.ps1 -Configuration Release -InstallProxy
+<img width="100%" src="assets/readme/v1.0.0/zh/native-aa.webp" alt="同为 1080p，放大 3.5 倍对比飞船终端按键边缘">
 
-# 如需回滚移除游戏目录里的 d3d11.dll 垫片：
-.\scripts\Deploy-Somnium.ps1 -UninstallProxy
-```
+### 帧生成
+
+<img width="100%" src="assets/readme/v1.0.0/zh/frame-generation.webp" alt="环绕飞船时开启帧生成，右上角显示渲染帧率与含生成帧的输出帧率">
+
+### 显卡支持
+
+| 功能 | AMD Radeon | NVIDIA GeForce |
+|:--|:--|:--|
+| [FSR 3 超分](https://gpuopen.com/news/fsr3-announce/) | RX 590 及以上 | GTX 10 系列及以上 |
+| [FSR 4.1 超分](https://gpuopen.com/amd-fsr-sdk/) | RX 6000 / 7000 / 9000 系列及部分锐龙核显 | 不支持 |
+| [FSR 3 帧生成](https://gpuopen.com/learn/amd_fsr_3_1_release/) | RX 5000 系列及以上 | RTX 20 系列及以上 |
+| [Anti-Lag 2](https://gpuopen.com/anti-lag-2/) | RX 5000 系列及以上、部分核显 | 不支持 |
+
+以上为 AMD 官方范围。实测显卡 **RX 7900 XTX**。需支持 DX12，默认使用 FSR 3。
+
+### 安装
+
+1. 用 r2modman 或 Thunderstore Mod Manager 安装 Somnium，打开配置文件夹。
+2. 退出游戏，将 `BepInEx/plugins/Aueser-Somnium/proxy/d3d11.dll` 复制到 `Lethal Company.exe` 旁，供帧生成使用。**已有同名文件时请勿覆盖。** 卸载时仅移除自己复制的文件。
+
+`F10` 查看帧率和实际版本，`Esc` 关闭兼容性提示。可选装 [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/) 在游戏内调整。
+
+</details>
+
+<details>
+<summary><strong>English</strong></summary>
+
+### Super Resolution
+
+<img width="100%" src="assets/readme/v1.0.0/en/super-resolution.webp" alt="Distant power lines at 3× zoom with stock rendering and FSR 4 Quality">
+
+### Native AA
+
+<img width="100%" src="assets/readme/v1.0.0/en/native-aa.webp" alt="Terminal key edges at 3.5× zoom with Native AA off and on at 1080p">
+
+### Frame Generation
+
+<img width="100%" src="assets/readme/v1.0.0/en/frame-generation.webp" alt="Frame generation switched on during a camera orbit, with render FPS and total output FPS">
+
+### GPU support
+
+| Feature | AMD Radeon | NVIDIA GeForce |
+|:--|:--|:--|
+| [FSR 3 upscaling](https://gpuopen.com/news/fsr3-announce/) | RX 590 or newer | GTX 10 series or newer |
+| [FSR 4.1 upscaling](https://gpuopen.com/amd-fsr-sdk/) | RX 6000 / 7000 / 9000 series and select Ryzen iGPUs | Unsupported |
+| [FSR 3 frame generation](https://gpuopen.com/learn/amd_fsr_3_1_release/) | RX 5000 series or newer | RTX 20 series or newer |
+| [Anti-Lag 2](https://gpuopen.com/anti-lag-2/) | RX 5000 series or newer and select iGPUs | Unsupported |
+
+AMD hardware guidelines. Tested on **RX 7900 XTX**. Requires DX12 support. FSR 3 is the default.
+
+### Installation
+
+1. Install Somnium with r2modman or Thunderstore Mod Manager. Open the profile folder.
+2. Close the game. For frame generation, copy `BepInEx/plugins/Aueser-Somnium/proxy/d3d11.dll` next to `Lethal Company.exe`. **Do not overwrite an existing file.** On uninstall, remove only the copy you added.
+
+Press `F10` for FPS and the active FSR version. Press `Esc` to dismiss compatibility notices. [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/) adds in-game settings.
+
+</details>

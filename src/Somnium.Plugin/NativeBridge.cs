@@ -94,6 +94,21 @@ internal sealed class NativeBridge : IDisposable
         }
     }
 
+    public int ReadRenderHealth(out ulong submitted)
+    {
+        submitted = 0;
+        if (!_nativeAvailable) return -1;
+        try
+        {
+            return Somnium_GetRenderHealth(out submitted);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError($"Somnium.Native cannot report render health: {ex.Message}");
+            return -1;
+        }
+    }
+
     public bool TryGetRuntimeStatus(out SomniumRuntimeStatus status)
     {
         status = default;
@@ -266,6 +281,9 @@ internal sealed class NativeBridge : IDisposable
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
+
+    [DllImport(SomniumConstants.NativeDllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern int Somnium_GetRenderHealth(out ulong submitted);
 
     [DllImport(SomniumConstants.NativeDllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern int Somnium_GetRuntimeStatus(out SomniumRuntimeStatus outStatus);

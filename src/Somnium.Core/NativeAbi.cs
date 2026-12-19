@@ -17,6 +17,10 @@ public enum SomniumStatusFlags : uint
     AntiLag2Supported = 1u << 7,
     AntiLag2Active = 1u << 8,
     AllowTearing = 1u << 9,
+    FsrDeviceUnsupported = 1u << 10,
+    UpscaleUnsupported = 1u << 11,
+    FrameGenUnsupported = 1u << 12,
+    UpscaleFallback = 1u << 13,
 }
 
 [Flags]

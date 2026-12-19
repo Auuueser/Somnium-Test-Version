@@ -23,7 +23,14 @@ public:
         , isSidecarNativeDx11_(runtime && runtime->GetD3D11On12Device() == nullptr)
     {
         InitCopyObjects();
-        CreateBridgedBackBuffer(desc_.Width, desc_.Height, desc_.Format);
+        if (!cmdList_ || !fence_ || !fenceEvent_ ||
+            (isSidecarNativeDx11_ && (!ctx11_4_ || !bbFence11_ || !bbFence12_)))
+            return;
+        for (const auto& allocator : cmdAllocs_)
+            if (!allocator) return;
+        if (!CreateBridgedBackBuffer(desc_.Width, desc_.Height, desc_.Format))
+            return;
+        ready_ = true;
         runtime_->NotifySwapChainMetrics(desc_.Width, desc_.Height, desc_.Format, desc_.BufferCount, allowTearing_);
         LogInfo("SomniumSwapChainProxy active (%s mode, %ux%u, fmt=%u, buffers=%u, allowTearing=%d).",
             isSidecarNativeDx11_ ? "Native DX11 + Sidecar DX12" : "D3D11On12",
@@ -31,10 +38,11 @@ public:
             desc_.BufferCount, allowTearing_ ? 1 : 0);
     }
 
+    bool IsReady() const { return ready_; }
+
     ~SomniumSwapChainProxy()
     {
         ReleaseBridgedBackBuffer();
-        WaitCopyGpu();
         if (fenceEvent_)
             CloseHandle(fenceEvent_);
     }
@@ -70,7 +78,8 @@ public:
     ULONG STDMETHODCALLTYPE Release() override
     {
         ULONG c = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (c == 0)
+        // Keep in-flight buffers alive on a stalled device rather than freeing them.
+        if (c == 0 && WaitCopyGpu())
             delete this;
         return c;
     }
@@ -125,8 +134,8 @@ public:
     HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL Fullscreen, IDXGIOutput* pTarget) override
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (runtime_)
-            runtime_->FrameGen().OnBeforeResize();
+        if (!WaitCopyGpu() || (runtime_ && !runtime_->FrameGen().OnBeforeResize()))
+            return DXGI_ERROR_WAS_STILL_DRAWING;
         return inner_->SetFullscreenState(Fullscreen, pTarget);
     }
 
@@ -143,10 +152,9 @@ public:
     HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags) override
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (runtime_)
-            runtime_->FrameGen().OnBeforeResize();
+        if (!WaitCopyGpu() || (runtime_ && !runtime_->FrameGen().OnBeforeResize()))
+            return DXGI_ERROR_WAS_STILL_DRAWING;
 
-        WaitCopyGpu();
         ReleaseBridgedBackBuffer();
 
         UINT actualCount = BufferCount ? std::max(BufferCount, 3u) : desc_.BufferCount;
@@ -171,7 +179,11 @@ public:
         {
             inner_->GetDesc1(&desc_);
             allowTearing_ = (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
-            CreateBridgedBackBuffer(desc_.Width, desc_.Height, desc_.Format);
+            if (!CreateBridgedBackBuffer(desc_.Width, desc_.Height, desc_.Format))
+            {
+                runtime_->ReportRenderFailure(-5);
+                return E_FAIL;
+            }
             if (runtime_)
                 runtime_->NotifySwapChainMetrics(desc_.Width, desc_.Height, desc_.Format, desc_.BufferCount, allowTearing_);
             LogInfo("SwapChain resized to %ux%u (fmt=%u, buffers=%u, tearing=%d).",
@@ -283,8 +295,8 @@ private:
         if (cmdAllocs_[0])
         {
             dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocs_[0].Get(), nullptr, IID_PPV_ARGS(&cmdList_));
-            if (cmdList_)
-                cmdList_->Close();
+            if (cmdList_ && FAILED(cmdList_->Close()))
+                cmdList_.Reset();
         }
         dev12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_));
         fenceEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -316,20 +328,21 @@ private:
         }
     }
 
-    void WaitCopyGpu()
+    bool WaitCopyGpu()
     {
-        ID3D12CommandQueue* queue = runtime_ ? runtime_->GetD3D12Queue() : nullptr;
-        if (!queue || !fence_ || !fenceEvent_)
-            return;
-        const uint64_t val = ++fenceValue_;
-        if (SUCCEEDED(queue->Signal(fence_.Get(), val)))
-        {
-            if (fence_->GetCompletedValue() < val)
-            {
-                fence_->SetEventOnCompletion(val, fenceEvent_);
-                WaitForSingleObject(fenceEvent_, 2000);
-            }
-        }
+        auto* queue = runtime_ ? runtime_->GetD3D12Queue() : nullptr;
+        return WaitForQueue(queue, fence_.Get(), fenceEvent_, fenceValue_, __FUNCTION__);
+    }
+
+    bool FinishCopy(ID3D12CommandQueue* queue, uint32_t slot)
+    {
+        const uint64_t value = ++fenceValue_;
+        copyFenceVals_[slot] = UINT64_MAX;
+        if (!CheckGpu(SUCCEEDED(queue->Signal(fence_.Get(), value)), __FUNCTION__))
+            return false;
+        copyFenceVals_[slot] = value;
+        return !runtime_->IsSyncGpuForced() ||
+            CheckGpu(FenceReached(fence_.Get(), fenceEvent_, value), __FUNCTION__);
     }
 
     bool CreateBridgedBackBuffer(uint32_t width, uint32_t height, DXGI_FORMAT format)
@@ -509,6 +522,11 @@ private:
         ID3D11DeviceContext* ctx11 = runtime_->GetRealD3D11Context();
         ID3D12CommandQueue* queue = runtime_->GetD3D12Queue();
 
+        // Check before advancing either ring or releasing a wrapped DX11 resource.
+        if (!CheckGpu(fence_ && fenceEvent_ && cmdAllocs_[copySlot_] &&
+            FenceReached(fence_.Get(), fenceEvent_, copyFenceVals_[copySlot_]), __FUNCTION__))
+            return DXGI_ERROR_WAS_STILL_DRAWING;
+
         if (isSidecarNativeDx11_)
         {
             if (ctx11 && ctx11_4_ && queue && unityBackBufferD3D11_ &&
@@ -521,32 +539,27 @@ private:
                 // GPU-side wait so DX11 never overwrites sharedBackBuffer11_[bbSlot] while DX12 is still copying from it
                 if (slotCopyDoneVal_[bbSlot] > 0)
                 {
-                    ctx11_4_->Wait(bbFence11_.Get(), slotCopyDoneVal_[bbSlot]);
+                    if (!CheckGpu(SUCCEEDED(ctx11_4_->Wait(bbFence11_.Get(), slotCopyDoneVal_[bbSlot])), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
                 }
 
                 // 1. Native DX11 copies Unity's finished backbuffer (World + UI) into sharedBackBuffer11_[bbSlot]
                 ctx11->CopyResource(sharedBackBuffer11_[bbSlot].Get(), unityBackBufferD3D11_.Get());
                 const uint64_t bbReadyVal = ++bbFenceVal_;
-                ctx11_4_->Signal(bbFence11_.Get(), bbReadyVal);
+                if (!CheckGpu(SUCCEEDED(ctx11_4_->Signal(bbFence11_.Get(), bbReadyVal)), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
                 ctx11->Flush();
 
                 // 2. Sidecar DX12 waits for DX11 copy, then copies sharedBackBuffer12_[bbSlot] -> FG SwapChain backbuffer
-                queue->Wait(bbFence12_.Get(), bbReadyVal);
+                if (!CheckGpu(SUCCEEDED(queue->Wait(bbFence12_.Get(), bbReadyVal)), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
 
                 const uint32_t cmdSlot = copySlot_;
                 copySlot_ = (copySlot_ + 1) % kCopyRingSize;
-                if (copyFenceVals_[cmdSlot] > 0 && fence_ && fence_->GetCompletedValue() < copyFenceVals_[cmdSlot])
-                {
-                    fence_->SetEventOnCompletion(copyFenceVals_[cmdSlot], fenceEvent_);
-                    WaitForSingleObject(fenceEvent_, 2000);
-                }
-
                 UINT bbIdx = inner_->GetCurrentBackBufferIndex();
                 ComPtr<ID3D12Resource> scBackBuffer;
                 if (SUCCEEDED(inner_->GetBuffer(bbIdx, IID_PPV_ARGS(&scBackBuffer))) && scBackBuffer)
                 {
-                    cmdAllocs_[cmdSlot]->Reset();
-                    cmdList_->Reset(cmdAllocs_[cmdSlot].Get(), nullptr);
+                    if (!CheckGpu(SUCCEEDED(cmdAllocs_[cmdSlot]->Reset()) &&
+                        SUCCEEDED(cmdList_->Reset(cmdAllocs_[cmdSlot].Get(), nullptr)), __FUNCTION__))
+                        return DXGI_ERROR_DEVICE_RESET;
 
                     D3D12_RESOURCE_BARRIER preBarriers[2]{};
                     preBarriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -571,27 +584,22 @@ private:
                     std::swap(postBarriers[1].Transition.StateBefore, postBarriers[1].Transition.StateAfter);
                     cmdList_->ResourceBarrier(2, postBarriers);
 
-                    cmdList_->Close();
+                    if (!CheckGpu(SUCCEEDED(cmdList_->Close()), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
                     ID3D12CommandList* lists[] = { cmdList_.Get() };
                     queue->ExecuteCommandLists(1, lists);
                 }
 
                 const uint64_t copyDoneVal = ++bbFenceVal_;
-                if (SUCCEEDED(queue->Signal(bbFence12_.Get(), copyDoneVal)))
+                if (!CheckGpu(SUCCEEDED(queue->Signal(bbFence12_.Get(), copyDoneVal)), __FUNCTION__))
                 {
-                    slotCopyDoneVal_[bbSlot] = copyDoneVal;
+                    // No DX11 hand-off is safe unless the DX12 copy has finished.
+                    if (!WaitCopyGpu()) copyFenceVals_[cmdSlot] = UINT64_MAX;
+                    return DXGI_ERROR_DEVICE_RESET;
                 }
+                slotCopyDoneVal_[bbSlot] = copyDoneVal;
 
-                const uint64_t sigVal = ++fenceValue_;
-                if (fence_ && SUCCEEDED(queue->Signal(fence_.Get(), sigVal)))
-                {
-                    copyFenceVals_[cmdSlot] = sigVal;
-                    if (runtime_->IsSyncGpuForced() && fence_->GetCompletedValue() < sigVal)
-                    {
-                        fence_->SetEventOnCompletion(sigVal, fenceEvent_);
-                        WaitForSingleObject(fenceEvent_, 2000);
-                    }
-                }
+                if (!FinishCopy(queue, cmdSlot))
+                    return DXGI_ERROR_WAS_STILL_DRAWING;
             }
         }
         else
@@ -610,18 +618,13 @@ private:
 
                 const uint32_t slot = copySlot_;
                 copySlot_ = (copySlot_ + 1) % kCopyRingSize;
-                if (copyFenceVals_[slot] > 0 && fence_ && fence_->GetCompletedValue() < copyFenceVals_[slot])
-                {
-                    fence_->SetEventOnCompletion(copyFenceVals_[slot], fenceEvent_);
-                    WaitForSingleObject(fenceEvent_, 2000);
-                }
-
                 UINT bbIdx = inner_->GetCurrentBackBufferIndex();
                 ComPtr<ID3D12Resource> scBackBuffer;
                 if (SUCCEEDED(inner_->GetBuffer(bbIdx, IID_PPV_ARGS(&scBackBuffer))) && scBackBuffer)
                 {
-                    cmdAllocs_[slot]->Reset();
-                    cmdList_->Reset(cmdAllocs_[slot].Get(), nullptr);
+                    if (!CheckGpu(SUCCEEDED(cmdAllocs_[slot]->Reset()) &&
+                        SUCCEEDED(cmdList_->Reset(cmdAllocs_[slot].Get(), nullptr)), __FUNCTION__))
+                        return DXGI_ERROR_DEVICE_RESET;
 
                     D3D12_RESOURCE_BARRIER preBarrier{};
                     preBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -647,14 +650,15 @@ private:
                     postBarriers[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                     cmdList_->ResourceBarrier(2, postBarriers);
 
-                    cmdList_->Close();
+                    if (!CheckGpu(SUCCEEDED(cmdList_->Close()), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
                     ID3D12CommandList* lists[] = { cmdList_.Get() };
                     queue->ExecuteCommandLists(1, lists);
                 }
                 else
                 {
-                    cmdAllocs_[slot]->Reset();
-                    cmdList_->Reset(cmdAllocs_[slot].Get(), nullptr);
+                    if (!CheckGpu(SUCCEEDED(cmdAllocs_[slot]->Reset()) &&
+                        SUCCEEDED(cmdList_->Reset(cmdAllocs_[slot].Get(), nullptr)), __FUNCTION__))
+                        return DXGI_ERROR_DEVICE_RESET;
                     D3D12_RESOURCE_BARRIER restoreBarrier{};
                     restoreBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                     restoreBarrier.Transition.pResource = unityBackBufferD3D12_.Get();
@@ -662,21 +666,13 @@ private:
                     restoreBarrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
                     restoreBarrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                     cmdList_->ResourceBarrier(1, &restoreBarrier);
-                    cmdList_->Close();
+                    if (!CheckGpu(SUCCEEDED(cmdList_->Close()), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
                     ID3D12CommandList* lists[] = { cmdList_.Get() };
                     queue->ExecuteCommandLists(1, lists);
                 }
 
-                const uint64_t sigVal = ++fenceValue_;
-                if (fence_ && SUCCEEDED(queue->Signal(fence_.Get(), sigVal)))
-                {
-                    copyFenceVals_[slot] = sigVal;
-                    if (runtime_->IsSyncGpuForced() && fence_->GetCompletedValue() < sigVal)
-                    {
-                        fence_->SetEventOnCompletion(sigVal, fenceEvent_);
-                        WaitForSingleObject(fenceEvent_, 2000);
-                    }
-                }
+                if (!FinishCopy(queue, slot))
+                    return DXGI_ERROR_WAS_STILL_DRAWING;
             }
         }
 
@@ -724,6 +720,7 @@ private:
     SomniumRuntime* runtime_ = nullptr;
     ComPtr<IDXGISwapChain4> inner_;
     DXGI_SWAP_CHAIN_DESC1 desc_{};
+    bool ready_ = false;
     bool allowTearing_ = false;
     bool isSidecarNativeDx11_ = false;
 
@@ -766,7 +763,13 @@ HRESULT CreateSomniumSwapChainProxy(
     if (!outProxy || !runtime || !innerSwapChain)
         return E_INVALIDARG;
 
-    *outProxy = new SomniumSwapChainProxy(runtime, std::move(innerSwapChain), desc, allowTearing);
+    auto* proxy = new SomniumSwapChainProxy(runtime, std::move(innerSwapChain), desc, allowTearing);
+    if (!proxy->IsReady())
+    {
+        delete proxy; // no copy work has been submitted
+        return E_FAIL;
+    }
+    *outProxy = proxy;
     return S_OK;
 }
 

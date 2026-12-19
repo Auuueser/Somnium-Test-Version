@@ -169,26 +169,15 @@ bool FsrUpscalerEngine::EnsureFence()
     return fenceEvent_ != nullptr;
 }
 
-void FsrUpscalerEngine::WaitForGpuIdle()
+bool FsrUpscalerEngine::WaitForGpuIdle()
 {
-    if (!queue_ || !fence_ || !fenceEvent_)
-        return;
-
-    const uint64_t val = ++fenceValue_;
-    if (SUCCEEDED(queue_->Signal(fence_.Get(), val)))
-    {
-        if (fence_->GetCompletedValue() < val)
-        {
-            fence_->SetEventOnCompletion(val, fenceEvent_);
-            WaitForSingleObject(fenceEvent_, 2000);
-        }
-    }
+    return WaitForQueue(queue_, fence_.Get(), fenceEvent_, fenceValue_, __FUNCTION__);
 }
 
-void FsrUpscalerEngine::Shutdown()
+bool FsrUpscalerEngine::Shutdown()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    WaitForGpuIdle();
+    if (!WaitForGpuIdle()) return false;
 
     if (context_ && ffx_ && ffx_->destroyContext)
     {
@@ -207,6 +196,7 @@ void FsrUpscalerEngine::Shutdown()
     }
     ctxMaxRenderW_ = ctxMaxRenderH_ = ctxMaxOutW_ = ctxMaxOutH_ = ctxFlags_ = 0;
     ctxPreferFsr4_ = false;
+    return true;
 }
 
 bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, uint32_t maxOutW, uint32_t maxOutH, uint32_t flags, bool preferFsr4)
@@ -225,7 +215,7 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
         return true;
     }
 
-    WaitForGpuIdle();
+    if (!WaitForGpuIdle()) return false;
     if (context_)
     {
         ffx_->destroyContext(&context_, nullptr);
@@ -239,6 +229,8 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
     if (SomniumRuntime::Instance().IsD3D12DebugEnabled())
         effectiveFlags |= FFX_UPSCALE_ENABLE_DEBUG_CHECKING;
 
+    compatibilityFlags_.store(0);
+    versionMajor_ = versionMinor_ = versionPatch_ = 0;
     // Enumerate available upscaler providers.
     // Pin latest FSR 3.1.x by default; allow opting into AMD's newest ML provider (e.g. FSR 4.1.2 in SDK 2.4.0+,
     // verified working on RDNA3 RX 7900 XTX via Dx11Sidecar) via SOMNIUM_FRAME_PREFER_FSR4 or SOMNIUM_PREFER_FSR4=1.
@@ -353,6 +345,8 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
 
     if (rc != FFX_API_RETURN_OK || !context_)
     {
+        if (NoCompatibleProvider(rc))
+            compatibilityFlags_.store(SOMNIUM_STATUS_UPSCALE_UNSUPPORTED);
         LogError("FsrUpscaler: ffxCreateContext failed rc=%u (%ux%u -> %ux%u, flags=0x%X)",
             rc, allocMaxRenderW, allocMaxRenderH, maxOutW, maxOutH, effectiveFlags);
         context_ = nullptr;
@@ -371,6 +365,9 @@ bool FsrUpscalerEngine::EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, 
     if (ffx_->query(&context_, &verQuery.header) == FFX_API_RETURN_OK && verQuery.versionName)
     {
         ParseSemVer(verQuery.versionName, versionMajor_, versionMinor_, versionPatch_);
+        // Publish only the confirmed outcome of this request, never a menu preference.
+        if (versionMajor_ > 0 && versionMajor_ < (preferFsr4 ? 4u : 3u))
+            compatibilityFlags_.store(SOMNIUM_STATUS_UPSCALE_FALLBACK);
         LogInfo("FSR Upscaler context created: provider='%s' (id=0x%llX) %ux%u -> %ux%u",
             verQuery.versionName, static_cast<unsigned long long>(verQuery.versionId),
             maxRenderW, maxRenderH, maxOutW, maxOutH);
@@ -391,7 +388,7 @@ bool FsrUpscalerEngine::EnsureReactiveMask(uint32_t width, uint32_t height)
     // Drain GPU before freeing an in-flight reactive mask texture (prevents use-after-free on quality/res changes)
     if (reactiveMask_)
     {
-        WaitForGpuIdle();
+        if (!WaitForGpuIdle()) return false;
         reactiveMask_.Reset();
         reactiveW_ = reactiveH_ = 0;
     }

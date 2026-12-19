@@ -90,6 +90,7 @@ std::wstring FindSomniumNativeDllPath()
     if (!bepInExRoot.empty())
     {
         const std::vector<std::wstring> candidates = {
+            bepInExRoot + L"\\plugins\\Aueser-Somnium\\native\\Somnium.Native.dll",
             bepInExRoot + L"\\plugins\\Auuueser-Somnium\\native\\Somnium.Native.dll",
             bepInExRoot + L"\\plugins\\Somnium\\native\\Somnium.Native.dll",
             bepInExRoot + L"\\plugins\\Auuueser-Somnium\\Somnium.Native.dll",
@@ -112,6 +113,7 @@ std::wstring FindSomniumNativeDllPath()
             dir = dir.substr(0, slash);
 
         const std::vector<std::wstring> localCandidates = {
+            dir + L"\\BepInEx\\plugins\\Aueser-Somnium\\native\\Somnium.Native.dll",
             dir + L"\\BepInEx\\plugins\\Auuueser-Somnium\\native\\Somnium.Native.dll",
             dir + L"\\BepInEx\\plugins\\Somnium\\native\\Somnium.Native.dll",
         };

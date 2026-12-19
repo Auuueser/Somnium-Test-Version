@@ -4,7 +4,7 @@ public static class SomniumConstants
 {
     public const string PluginGuid = "com.auuueser.somnium";
     public const string PluginName = "Somnium";
-    public const string PluginVersion = "0.1.0";
+    public const string PluginVersion = "1.0.0";
 
     public const uint NativeAbiVersion = 1u;
 

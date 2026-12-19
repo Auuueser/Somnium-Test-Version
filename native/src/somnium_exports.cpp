@@ -2,28 +2,46 @@
 
 namespace {
 
+std::atomic<uint64_t> lastUpscaleFrameId{0};
+uint64_t pendingUpscaleFrameId = 0; // accessed only by ordered Unity render events
+
 void __stdcall SomniumUnityRenderEvent(int32_t eventId, void* data)
 {
     if (eventId == SOMNIUM_EVENT_DISPATCH_UPSCALE && data)
     {
         auto* submission = static_cast<const SomniumFrameSubmission*>(data);
-        somnium::SomniumRuntime::Instance().SubmitFrame(submission);
+        auto& runtime = somnium::SomniumRuntime::Instance();
+        const int32_t result = runtime.SubmitFrame(submission);
+        pendingUpscaleFrameId = 0;
+        if (result < 0)
+            runtime.ReportRenderFailure(result);
+        else if (submission->upscaleOutputTexture)
+        {
+            if (submission->flags & SOMNIUM_FRAME_DEFER_COPYBACK)
+                pendingUpscaleFrameId = submission->frameId;
+            else
+                lastUpscaleFrameId.store(submission->frameId);
+        }
     }
     else if (eventId == SOMNIUM_EVENT_PREPARE_FRAMEGEN && data)
     {
         auto* submission = static_cast<const SomniumFrameSubmission*>(data);
         if (submission->hudLessColorTexture)
         {
-            somnium::SomniumRuntime::Instance().SubmitHudLessColor(
+            const int32_t result = somnium::SomniumRuntime::Instance().SubmitHudLessColor(
                 submission->frameId,
                 submission->hudLessColorTexture,
                 submission->outputWidth,
                 submission->outputHeight);
+            if (result < 0) somnium::SomniumRuntime::Instance().ReportRenderFailure(result);
         }
     }
     else if (eventId == SOMNIUM_EVENT_FINISH_UPSCALE)
     {
-        somnium::SomniumRuntime::Instance().FinishUpscale();
+        auto& runtime = somnium::SomniumRuntime::Instance();
+        if (runtime.FinishUpscale() == 0 && !runtime.RenderError() && pendingUpscaleFrameId)
+            lastUpscaleFrameId.store(pendingUpscaleFrameId);
+        pendingUpscaleFrameId = 0;
     }
     else if (eventId == SOMNIUM_EVENT_SHUTDOWN_RESOURCES)
     {
@@ -34,6 +52,13 @@ void __stdcall SomniumUnityRenderEvent(int32_t eventId, void* data)
 } // namespace
 
 extern "C" {
+
+SOMNIUM_API int32_t __cdecl Somnium_GetRenderHealth(uint64_t* frameId)
+{
+    if (!frameId) return -1;
+    *frameId = lastUpscaleFrameId.load();
+    return somnium::SomniumRuntime::Instance().RenderError();
+}
 
 SOMNIUM_API int32_t __cdecl Somnium_GetRuntimeStatus(SomniumRuntimeStatus* outStatus)
 {

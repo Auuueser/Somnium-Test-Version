@@ -6,8 +6,8 @@ public static class SomniumLocalization
 
     public static string FsrProviderDescription(bool useChinese) => Pick(
         useChinese,
-        "FSR 超分辨率后端：Fsr3=默认 FSR 3.1.6（兼容全部 DX12 显卡）；Fsr4Experimental=实验性 FSR 4.1.2 ML（需 AMD RDNA 3/4 与 SDK 2.4.0+，不支持时自动回退至 FSR 3.1.6）。",
-        "FSR upscaler provider: Fsr3 = default FSR 3.1.6 (all DX12 GPUs); Fsr4Experimental = experimental FSR 4.1.2 ML (requires RDNA 3/4 and SDK 2.4.0+; automatically falls back to FSR 3.1.6 if unsupported).");
+        "默认使用 FSR 3.1.6。选择实验性 FSR 4.1.2 后，若当前显卡或驱动不支持，将尝试自动切换至 FSR 3。",
+        "Use FSR 3.1.6 by default. Experimental FSR 4.1.2 will try FSR 3 if the GPU or driver does not support it.");
 
     public static string WorldTextFilteringDescription(bool useChinese) => Pick(
         useChinese,
@@ -16,6 +16,6 @@ public static class SomniumLocalization
 
     public static string ModDescription(bool useChinese) => Pick(
         useChinese,
-        "为《致命公司》引入 AMD FSR 3.1.6（含实验性 FSR 4.1.2 ML）超分辨率、FSR 3 帧生成（HUD-Less 防重影）与 AMD Anti-Lag 2 低延迟技术。",
-        "Brings AMD FSR 3.1.6 (with experimental FSR 4.1.2 ML) Super Resolution, FSR 3 Frame Generation (HUD-Less), and AMD Anti-Lag 2 low-latency tech to Lethal Company.");
+        "为《致命公司》提供 FSR 3/4 超分辨率、帧生成和 AMD Anti-Lag 2 低延迟。",
+        "Lethal Company with FSR 3/4 upscaling, frame generation and AMD Anti-Lag 2 for lower latency.");
 }

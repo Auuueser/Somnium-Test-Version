@@ -234,6 +234,25 @@ void SomniumRuntime::LoadNativeConfig(const std::wstring& nativeDir)
         d3d12Debug ? 1 : 0);
 }
 
+bool SomniumRuntime::CheckFsrDevice(HRESULT result, ID3D12Device* device)
+{
+    // A failed query is inconclusive. Only reject an explicit unsupported result.
+    bool unsupported = result == DXGI_ERROR_UNSUPPORTED;
+    if (SUCCEEDED(result) && device)
+    {
+        D3D12_FEATURE_DATA_SHADER_MODEL sm{ D3D_SHADER_MODEL_6_2 };
+        unsupported = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+            sm.HighestShaderModel < D3D_SHADER_MODEL_6_2;
+    }
+    if (unsupported)
+    {
+        unsupportedDevice_.store(true);
+        ReportRenderFailure(-5);
+        LogWarn("DirectX 12 with Shader Model 6.2 unavailable. Keeping native game rendering.");
+    }
+    return !unsupported;
+}
+
 void SomniumRuntime::EnsureInitialized()
 {
     std::lock_guard<std::mutex> lock(initMutex_);
@@ -275,7 +294,7 @@ HRESULT SomniumRuntime::HandleD3D11CreateDevice(
     auto pfnCreate11On12 = reinterpret_cast<PfnD3D11On12CreateDevice>(GetProcAddress(sysD3D11, "D3D11On12CreateDevice"));
 
     // Only intercept the main hardware device (not NULL probe calls with ppDevice==nullptr or WARP/reference)
-    if (!ppDevice || !pfnSysCreate || (DriverType != D3D_DRIVER_TYPE_HARDWARE && DriverType != D3D_DRIVER_TYPE_UNKNOWN))
+    if (!ffx_.IsReady() || !ppDevice || !pfnSysCreate || (DriverType != D3D_DRIVER_TYPE_HARDWARE && DriverType != D3D_DRIVER_TYPE_UNKNOWN))
     {
         return pfnSysCreate
             ? pfnSysCreate(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext)
@@ -326,6 +345,7 @@ HRESULT SomniumRuntime::HandleD3D11CreateDevice(
             sidecarOk = EnsureDx11SidecarReady(dev11.Get(), ctx11.Get());
         }
 
+        if (!sidecarOk) ReportRenderFailure(-5);
         if (sidecarOk && !disableSwapChainProxy_)
         {
             if (pAdapter)
@@ -433,6 +453,8 @@ HRESULT SomniumRuntime::HandleD3D11CreateDevice(
 
     ComPtr<ID3D12Device> dev12;
     HRESULT hr = D3D12CreateDevice(chosenAdapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev12));
+    if (!CheckFsrDevice(hr, dev12.Get()))
+        return pfnSysCreate(pAdapter, DriverType, Software, Flags, pFeatureLevels, FeatureLevels, SDKVersion, ppDevice, pFeatureLevel, ppImmediateContext);
     if (SUCCEEDED(hr) && dev12 && debugLayerActive)
     {
         ComPtr<ID3D12InfoQueue1> iq1;
@@ -613,7 +635,17 @@ HRESULT SomniumRuntime::HandleD3D11CreateDeviceAndSwapChain(
             return E_FAIL;
 
         DXGI_SWAP_CHAIN_DESC localDesc = *pSwapChainDesc;
-        hr = CreateProxiedSwapChainLegacy(factory2.Get(), &localDesc, ppSwapChain);
+        if (ffx_.IsReady() && !RenderError() && !disableSwapChainProxy_ &&
+            SameComIdentity(dev.Get(), realD3D11Device_.Get()))
+            hr = CreateProxiedSwapChainLegacy(factory2.Get(), &localDesc, ppSwapChain);
+        else
+            hr = E_FAIL;
+        if (FAILED(hr))
+        {
+            hr = g_origCreateSwapChain
+                ? g_origCreateSwapChain(factory2.Get(), dev.Get(), &localDesc, ppSwapChain)
+                : factory2->CreateSwapChain(dev.Get(), &localDesc, ppSwapChain);
+        }
         if (FAILED(hr))
             return hr;
     }
@@ -633,7 +665,7 @@ HRESULT SomniumRuntime::CreateProxiedSwapChainForHwnd(
     IDXGIOutput* restrictToOutput,
     IDXGISwapChain1** outSwapChain)
 {
-    if (!realFactory || !desc || !outSwapChain || !d3d12Queue_)
+    if (RenderError() || !realFactory || !desc || !outSwapChain || !d3d12Queue_)
         return E_INVALIDARG;
 
     const bool allowTearing = !disableTearing_ && QueryAllowTearing(realFactory);
@@ -699,7 +731,11 @@ HRESULT SomniumRuntime::CreateProxiedSwapChainForHwnd(
     ComPtr<IDXGISwapChain4> proxySc;
     HRESULT hr = CreateSomniumSwapChainProxy(this, innerSc4, dx12Desc, effectiveAllowTearing, &proxySc);
     if (FAILED(hr))
+    {
+        ReportRenderFailure(-5);
+        if (fgWrapped) frameGen_.Shutdown();
         return hr;
+    }
 
     *outSwapChain = proxySc.Detach();
     return S_OK;
@@ -796,7 +832,9 @@ int32_t SomniumRuntime::GetRuntimeStatus(SomniumRuntimeStatus* outStatus)
     outStatus->structSize = sizeof(SomniumRuntimeStatus);
     outStatus->abiVersion = SOMNIUM_ABI_VERSION;
 
-    uint32_t flags = SOMNIUM_STATUS_NONE;
+    uint32_t flags = upscaler_.CompatibilityFlags();
+    if (unsupportedDevice_.load())      flags |= SOMNIUM_STATUS_FSR_DEVICE_UNSUPPORTED;
+    if (frameGen_.IsUnsupported())      flags |= SOMNIUM_STATUS_FG_UNSUPPORTED;
     if (proxyActive_)                   flags |= SOMNIUM_STATUS_PROXY_ACTIVE;
     if (d3d11On12Device_)               flags |= SOMNIUM_STATUS_D3D11ON12_READY;
     if (swapChainW_.load() > 0)         flags |= SOMNIUM_STATUS_D3D12_SWAPCHAIN_READY;
@@ -889,7 +927,7 @@ bool SomniumRuntime::EnsureSubmitCommandObjects()
         LogError("SomniumRuntime: CreateCommandList failed hr=0x%08X", static_cast<unsigned>(hr));
         return false;
     }
-    submitCmdList_->Close();
+    if (FAILED(submitCmdList_->Close())) return false;
 
     hr = d3d12Device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&submitFence_));
     if (FAILED(hr))
@@ -902,19 +940,9 @@ bool SomniumRuntime::EnsureSubmitCommandObjects()
     return submitFenceEvent_ != nullptr;
 }
 
-void SomniumRuntime::WaitSubmitGpuIdle()
+bool SomniumRuntime::WaitSubmitGpuIdle()
 {
-    if (!d3d12Queue_ || !submitFence_ || !submitFenceEvent_)
-        return;
-    const uint64_t val = ++submitFenceValue_;
-    if (SUCCEEDED(d3d12Queue_->Signal(submitFence_.Get(), val)))
-    {
-        if (submitFence_->GetCompletedValue() < val)
-        {
-            submitFence_->SetEventOnCompletion(val, submitFenceEvent_);
-            WaitForSingleObject(submitFenceEvent_, 2000);
-        }
-    }
+    return WaitForQueue(d3d12Queue_.Get(), submitFence_.Get(), submitFenceEvent_, submitFenceValue_, __FUNCTION__);
 }
 
 namespace {
@@ -997,16 +1025,19 @@ private:
 
 int32_t SomniumRuntime::SubmitFrame(const SomniumFrameSubmission* submission)
 {
+    if (RenderError()) return RenderError();
     if (!submission || submission->structSize != sizeof(SomniumFrameSubmission) || submission->abiVersion != SOMNIUM_ABI_VERSION)
     {
-        lastErrorCode_.store(-2, std::memory_order_relaxed);
+        ReportRenderFailure(-2);
         return -2;
     }
 
     if (!d3d11On12Device_ || !realD3D11Context_)
     {
         // OptiScaler-style Native DX11 + Sidecar DX12 shared-texture/fence path (ZERO D3D11On12!)
-        return SubmitFrameViaDx11Sidecar(submission);
+        const int32_t result = SubmitFrameViaDx11Sidecar(submission);
+        if (result < 0) ReportRenderFailure(result);
+        return result;
     }
 
     const bool wantUpscale =
@@ -1035,6 +1066,7 @@ int32_t SomniumRuntime::SubmitFrame(const SomniumFrameSubmission* submission)
     uint64_t targetFgFrameId = 0;
     const bool fgPrepared = frameGen_.BeginPrepareFrame(*submission, targetFgFrameId);
 
+    if (RenderError()) return RenderError();
     bool ok = !upscaleFailed;
 
     // Combined single-unwrap, single-flush, single-command-list GPU submission for FSR 3.1.x Upscaler + FSR 3 FG PrepareV2!
@@ -1048,7 +1080,7 @@ int32_t SomniumRuntime::SubmitFrame(const SomniumFrameSubmission* submission)
             if (upscalePrepared)
             {
                 upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-                lastErrorCode_.store(-4, std::memory_order_relaxed);
+                ReportRenderFailure(-4);
                 ok = false;
             }
         }
@@ -1102,7 +1134,7 @@ int32_t SomniumRuntime::SubmitFrame(const SomniumFrameSubmission* submission)
                 if (upscalePrepared)
                 {
                     upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-                    lastErrorCode_.store(-4, std::memory_order_relaxed);
+                    ReportRenderFailure(-4);
                     ok = false;
                 }
                 // ScopedUnwrappedBatch destructor returns any already-unwrapped resources cleanly
@@ -1130,14 +1162,10 @@ int32_t SomniumRuntime::SubmitFrame(const SomniumFrameSubmission* submission)
                 // Wait ONLY if this ring slot from 3 frames ago is still executing on the GPU
                 const uint32_t slot = submitRingSlot_;
                 submitRingSlot_ = (submitRingSlot_ + 1) % kSubmitRingSize;
-                if (submitFenceVals_[slot] > 0 && submitFence_->GetCompletedValue() < submitFenceVals_[slot])
-                {
-                    submitFence_->SetEventOnCompletion(submitFenceVals_[slot], submitFenceEvent_);
-                    WaitForSingleObject(submitFenceEvent_, 2000);
-                }
-
-                submitAllocators_[slot]->Reset();
-                submitCmdList_->Reset(submitAllocators_[slot].Get(), nullptr);
+                if (!CheckGpu(FenceReached(submitFence_.Get(), submitFenceEvent_, submitFenceVals_[slot]) &&
+                    SUCCEEDED(submitAllocators_[slot]->Reset()) &&
+                    SUCCEEDED(submitCmdList_->Reset(submitAllocators_[slot].Get(), nullptr)), __FUNCTION__))
+                    return -6;
 
                 // Explicitly transition all unwrapped resources COMMON -> COMPUTE_READ / UNORDERED_ACCESS
                 // (matches proven LCFSR RX 7900 XTX barrier contract — never relies on FFX COMMON implicit transitions)
@@ -1182,7 +1210,7 @@ int32_t SomniumRuntime::SubmitFrame(const SomniumFrameSubmission* submission)
                     else
                     {
                         upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-                        lastErrorCode_.store(-4, std::memory_order_relaxed);
+                        ReportRenderFailure(-4);
                         ok = false;
                     }
                 }
@@ -1216,7 +1244,7 @@ int32_t SomniumRuntime::SubmitFrame(const SomniumFrameSubmission* submission)
                     submitCmdList_->ResourceBarrier(preCount, postBarriers);
                 }
 
-                submitCmdList_->Close();
+                if (!CheckGpu(SUCCEEDED(submitCmdList_->Close()), __FUNCTION__)) return -6;
 
                 if (recordedAny)
                 {
@@ -1225,15 +1253,12 @@ int32_t SomniumRuntime::SubmitFrame(const SomniumFrameSubmission* submission)
 
                     const uint64_t signalVal = ++submitFenceValue_;
                     HRESULT sigHr = d3d12Queue_->Signal(submitFence_.Get(), signalVal);
-                    submitFenceVals_[slot] = SUCCEEDED(sigHr) ? signalVal : 0;
-
-                    if (forceSyncGpu_ && SUCCEEDED(sigHr) && submitFence_->GetCompletedValue() < signalVal)
-                    {
-                        submitFence_->SetEventOnCompletion(signalVal, submitFenceEvent_);
-                        WaitForSingleObject(submitFenceEvent_, 2000);
-                    }
-
-                    batch.ReturnAll(SUCCEEDED(sigHr) ? submitFence_.Get() : nullptr, SUCCEEDED(sigHr) ? signalVal : 0);
+                    submitFenceVals_[slot] = SUCCEEDED(sigHr) ? signalVal : UINT64_MAX;
+                    if (FAILED(sigHr)) WaitSubmitGpuIdle();
+                    batch.ReturnAll(SUCCEEDED(sigHr) ? submitFence_.Get() : nullptr, signalVal);
+                    if (!CheckGpu(SUCCEEDED(sigHr) && (!forceSyncGpu_ ||
+                        FenceReached(submitFence_.Get(), submitFenceEvent_, signalVal)), __FUNCTION__))
+                        return -6;
 
                     if (upscaleRecorded)
                     {
@@ -1258,7 +1283,7 @@ int32_t SomniumRuntime::SubmitFrame(const SomniumFrameSubmission* submission)
     else if (upscaleFailed)
     {
         upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-        lastErrorCode_.store(-4, std::memory_order_relaxed);
+        ReportRenderFailure(-4);
     }
 
     // Optional HUD-less world color texture if provided directly in this submission
@@ -1280,6 +1305,7 @@ int32_t SomniumRuntime::SubmitHudLessColor(uint64_t frameId, void* hudLessD3D11T
 {
     if (!enableHudLess_)
         return 0;
+    if (RenderError()) return RenderError();
     if (!hudLessD3D11Texture)
         return -1;
     if (!d3d11On12Device_ || !realD3D11Context_)
@@ -1353,11 +1379,9 @@ void SomniumRuntime::DrainD3D12InfoQueue(const char* tag)
 void SomniumRuntime::Shutdown()
 {
     LogInfo("SomniumRuntime shutting down...");
-    WaitSubmitGpuIdle();
-    frameGen_.Shutdown();
-    upscaler_.Shutdown();
+    if (!WaitSubmitGpuIdle() || !frameGen_.Shutdown() || !upscaler_.Shutdown() || !ShutdownDx11Sidecar())
+        return; // retain resources and runtime DLLs while the GPU may still reference them
     antiLag2_.Shutdown();
-    ShutdownDx11Sidecar();
     submitCmdList_.Reset();
     for (uint32_t i = 0; i < kSubmitRingSize; ++i)
     {

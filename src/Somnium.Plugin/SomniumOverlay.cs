@@ -9,6 +9,7 @@ internal sealed class SomniumOverlay
     private readonly NativeBridge _native;
     private readonly SomniumHdrpPipeline _pipeline;
     private readonly SomniumConfig _config;
+    private readonly CompatibilityPopup _popup;
 
     private GUIStyle? _boxStyle;
     private GUIStyle? _textStyle;
@@ -23,6 +24,7 @@ internal sealed class SomniumOverlay
         _native = native;
         _pipeline = pipeline;
         _config = config;
+        _popup = new CompatibilityPopup(config);
     }
 
     public void OnUpdate()
@@ -37,7 +39,8 @@ internal sealed class SomniumOverlay
         if (Time.unscaledTime >= _nextStatusPollTime)
         {
             _nextStatusPollTime = Time.unscaledTime + 0.25f;
-            _native.TryGetRuntimeStatus(out _cachedStatus);
+            if (_native.TryGetRuntimeStatus(out _cachedStatus))
+                _popup.Observe(_cachedStatus);
             if (_config.OverlayEnabled.Value)
             {
                 _cachedOverlayText = BuildOverlayText();
@@ -45,7 +48,15 @@ internal sealed class SomniumOverlay
         }
     }
 
+    public void Dispose() => _popup.Dispose();
+
     public void OnGui()
+    {
+        DrawTelemetry();
+        _popup.Draw();
+    }
+
+    private void DrawTelemetry()
     {
         if (!_config.OverlayEnabled.Value)
             return;
@@ -65,6 +76,11 @@ internal sealed class SomniumOverlay
 
     private string BuildOverlayText()
     {
+        if (_pipeline.RenderFailure != null)
+            return _config.UseChinese
+                ? "Somnium 已停用，已恢复游戏画面。重启游戏后重试。"
+                : "Somnium disabled. Using game rendering. Restart to retry.";
+
         var flags = (SomniumStatusFlags)_cachedStatus.StatusFlags;
 
         string swapDims = _cachedStatus.SwapChainWidth > 0 && _cachedStatus.SwapChainHeight > 0
@@ -99,9 +115,9 @@ internal sealed class SomniumOverlay
             string versionTag = _cachedStatus.FsrUpscalerVersionMajor >= 4
                 ? $"{_cachedStatus.FsrUpscalerVersionMajor}.{_cachedStatus.FsrUpscalerVersionMinor}.{_cachedStatus.FsrUpscalerVersionPatch} ML"
                 : $"{_cachedStatus.FsrUpscalerVersionMajor}.{_cachedStatus.FsrUpscalerVersionMinor}.{_cachedStatus.FsrUpscalerVersionPatch}";
-            if (_config.FsrProvider.Value == FsrProviderMode.Fsr4Experimental && _cachedStatus.FsrUpscalerVersionMajor < 4)
+            if (flags.HasFlag(SomniumStatusFlags.UpscaleFallback))
             {
-                versionTag += " (FSR4 Fallback)";
+                versionTag += " (Fallback)";
             }
 
             srLine = $"SR: FSR {versionTag} " +

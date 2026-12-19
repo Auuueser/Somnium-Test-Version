@@ -20,7 +20,11 @@ typedef enum SomniumStatusFlags : uint32_t
     SOMNIUM_STATUS_FSR_FRAMEGEN_ACTIVE    = 1u << 6,
     SOMNIUM_STATUS_ANTILAG2_SUPPORTED     = 1u << 7,
     SOMNIUM_STATUS_ANTILAG2_ACTIVE        = 1u << 8,
-    SOMNIUM_STATUS_ALLOW_TEARING          = 1u << 9
+    SOMNIUM_STATUS_ALLOW_TEARING          = 1u << 9,
+    SOMNIUM_STATUS_FSR_DEVICE_UNSUPPORTED = 1u << 10,
+    SOMNIUM_STATUS_UPSCALE_UNSUPPORTED    = 1u << 11,
+    SOMNIUM_STATUS_FG_UNSUPPORTED         = 1u << 12,
+    SOMNIUM_STATUS_UPSCALE_FALLBACK       = 1u << 13
 } SomniumStatusFlags;
 
 typedef enum SomniumFrameFlags : uint32_t
@@ -132,6 +136,8 @@ static_assert(sizeof(SomniumRuntimeStatus) == 112, "SomniumRuntimeStatus ABI siz
 
 typedef void (__stdcall *SomniumRenderEventAndDataFunc)(int32_t eventId, void* data);
 
+// Last successfully submitted Unity upscale and sticky render error, read without blocking the render thread.
+SOMNIUM_API int32_t __cdecl Somnium_GetRenderHealth(uint64_t* lastUpscaleFrameId);
 SOMNIUM_API int32_t __cdecl Somnium_GetRuntimeStatus(SomniumRuntimeStatus* outStatus);
 SOMNIUM_API int32_t __cdecl Somnium_GetJitterPhaseCount(uint32_t renderWidth, uint32_t displayWidth, int32_t* outPhaseCount);
 SOMNIUM_API int32_t __cdecl Somnium_GetJitterOffset(int32_t index, int32_t phaseCount, float* outJitterX, float* outJitterY);

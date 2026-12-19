@@ -1,0 +1,9 @@
+{
+  "name": "Somnium",
+  "version_number": "1.0.0",
+  "website_url": "https://github.com/Auuueser/Somnium-Test-Version",
+  "description": "Lethal Company with FSR 3/4 upscaling, frame generation and AMD Anti-Lag 2 for lower latency.",
+  "dependencies": [
+    "BepInEx-BepInExPack-5.4.2100"
+  ]
+}

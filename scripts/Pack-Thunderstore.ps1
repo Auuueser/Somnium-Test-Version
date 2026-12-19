@@ -1,0 +1,60 @@
+param(
+    [string]$Ref = 'main'
+)
+
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$root = Split-Path -Parent $PSScriptRoot
+$metadata = Get-Content -Raw -Encoding UTF8 -LiteralPath "$root\thunderstore\manifest.json" | ConvertFrom-Json
+$version = $metadata.version_number
+$repo = $metadata.website_url.TrimEnd('/')
+$raw = $repo.Replace('https://github.com/', 'https://raw.githubusercontent.com/') + "/$Ref/"
+$nativeDir = 'artifacts/native/Release'
+$files = [ordered]@{
+    'manifest.json' = 'thunderstore/manifest.json'
+    'icon.png' = 'thunderstore/icon.png'
+    'THIRD_PARTY_NOTICES.md' = 'THIRD_PARTY_NOTICES.md'
+    'plugins/Somnium.dll' = 'src/Somnium.Plugin/bin/Release/netstandard2.1/Somnium.dll'
+    'plugins/Somnium.Core.dll' = 'src/Somnium.Core/bin/Release/netstandard2.1/Somnium.Core.dll'
+    'plugins/proxy/d3d11.dll' = "$nativeDir/d3d11.dll"
+    'plugins/native/Somnium.Native.dll' = "$nativeDir/Somnium.Native.dll"
+}
+foreach ($component in 'loader','upscaler','framegeneration') {
+    $name = "amd_fidelityfx_${component}_dx12.dll"
+    $files["plugins/native/$name"] = "$nativeDir/$name"
+}
+
+$readme = Get-Content -Raw -Encoding UTF8 -LiteralPath "$root\README.md"
+if (!$readme.Contains($metadata.description) -or !$readme.Contains("v$version/")) {
+    throw 'Version or description mismatch between README.md and manifest.json.'
+}
+foreach ($match in [regex]::Matches($readme, 'src="(assets/readme/[^"]+)"')) {
+    $asset = $match.Groups[1].Value
+    if (!(Test-Path -LiteralPath "$root\$asset" -PathType Leaf)) { throw "Missing demo $asset" }
+}
+$readme = $readme.Replace('src="assets/', 'src="' + $raw + 'assets/').Replace('href="docs/', 'href="' + $repo + "/blob/$Ref/docs/")
+foreach ($path in $files.Values) {
+    $item = Get-Item -LiteralPath "$root\$path"
+    if ($item.Extension -eq '.dll' -and $item.Length -lt 1024) { throw "Incomplete $path" }
+    if ($item.Name -in 'Somnium.dll','Somnium.Core.dll') {
+        $assembly = [Reflection.AssemblyName]::GetAssemblyName($item.FullName)
+        if ($assembly.Version.ToString(3) -ne $version) { throw "Rebuild $path for $version" }
+    }
+}
+
+$out = New-Item -ItemType Directory -Force -Path "$root\artifacts\thunderstore"
+$zip = Join-Path $out.FullName "$($metadata.name)-$version.zip"
+$stage = "$zip.$([guid]::NewGuid()).tmp"
+$archive = [IO.Compression.ZipFile]::Open($stage, 'Create')
+try {
+    $entry = $archive.CreateEntry('README.md')
+    $writer = [IO.StreamWriter]::new($entry.Open(), [Text.UTF8Encoding]::new($false))
+    try { $writer.Write($readme) } finally { $writer.Dispose() }
+    foreach ($file in $files.GetEnumerator()) {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, "$root\$($file.Value)", $file.Key)
+    }
+} finally {
+    $archive.Dispose()
+}
+Move-Item -LiteralPath $stage -Destination $zip -Force
+Write-Host "Built $zip"

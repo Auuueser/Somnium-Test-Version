@@ -1,4 +1,5 @@
 #include "somnium_abi.h"
+#include "somnium_fence.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -384,11 +385,40 @@ static int RunNativeDx11SidecarSmoke()
     return ok ? 0 : 9;
 }
 
+static int TestRenderProtection()
+{
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+        return 1;
+
+    // Leave a new fence unsignalled, then deliver a stale wakeup.
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event) return 1;
+    bool ok = !somnium::FenceReached(fence.Get(), event, 1, 10) &&
+        SUCCEEDED(fence->Signal(1)) && !somnium::FenceReached(fence.Get(), event, 2, 10) &&
+        SUCCEEDED(fence->Signal(2)) && somnium::FenceReached(fence.Get(), event, 2);
+    CloseHandle(event);
+
+    uint64_t frame = 0;
+    SomniumFrameSubmission invalid{};
+    auto dispatch = Somnium_GetRenderEventAndDataFunc();
+    dispatch(SOMNIUM_EVENT_DISPATCH_UPSCALE, &invalid);
+    dispatch(SOMNIUM_EVENT_FINISH_UPSCALE, nullptr);
+    ok = ok && Somnium_GetRenderHealth(&frame) < 0 && !frame;
+    std::printf("%s GPU timeout, stale wakeup, completion and failed render event checks.\n", ok ? "[PASS]" : "[FAIL]");
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char** argv)
 {
     bool testCap = false;
+    bool missingRuntime = false;
     for (int i = 1; i < argc; ++i)
     {
+        if (std::strcmp(argv[i], "--missing-runtime") == 0) missingRuntime = true;
+        if (std::strcmp(argv[i], "--protection") == 0) return TestRenderProtection();
         if (std::strcmp(argv[i], "--sidecar") == 0)
             return RunNativeDx11SidecarSmoke();
         if (std::strcmp(argv[i], "--test-cap") == 0)
@@ -455,6 +485,18 @@ int main(int argc, char** argv)
     {
         std::printf("[FAIL] CreateSwapChainForHwnd failed hr=0x%08X\n", static_cast<unsigned>(hr));
         return 4;
+    }
+
+    if (missingRuntime)
+    {
+        SomniumRuntimeStatus status{};
+        ComPtr<ID3D11Texture2D> backBuffer;
+        bool ok = Somnium_GetRuntimeStatus(&status) == 0 &&
+            !(status.statusFlags & (SOMNIUM_STATUS_FFX_LOADER_LOADED | SOMNIUM_STATUS_D3D12_SWAPCHAIN_READY)) &&
+            SUCCEEDED(swapChain->GetBuffer(0, IID_PPV_ARGS(&backBuffer))) && backBuffer &&
+            SUCCEEDED(swapChain->Present(0, 0));
+        std::printf("%s Original D3D11 presentation without AMD runtime.\n", ok ? "[PASS]" : "[FAIL]");
+        return ok ? 0 : 1;
     }
 
     // 3. Allocate D3D11 textures mimicking real Unity HDRP 14 in Lethal Company:
@@ -659,8 +701,14 @@ int main(int argc, char** argv)
             SOMNIUM_FRAME_ENABLE_ANTILAG2 |
             SOMNIUM_FRAME_DEPTH_INVERTED;
 
-        int32_t rc = Somnium_SubmitFrame(&sub);
-        if (rc != 0)
+        sub.flags |= SOMNIUM_FRAME_DEFER_COPYBACK;
+        auto dispatch = Somnium_GetRenderEventAndDataFunc();
+        dispatch(SOMNIUM_EVENT_DISPATCH_UPSCALE, &sub);
+        uint64_t submitted = 0;
+        if (Somnium_GetRenderHealth(&submitted) || submitted >= sub.frameId) return 7;
+        dispatch(SOMNIUM_EVENT_FINISH_UPSCALE, nullptr);
+        int32_t rc = Somnium_GetRenderHealth(&submitted);
+        if (rc != 0 || submitted != sub.frameId)
         {
             char msg[512]{};
             Somnium_GetLastMessage(msg, sizeof(msg));
@@ -670,7 +718,7 @@ int main(int argc, char** argv)
         ++expectedDispatches;
 
         // Exercise separate AfterPostProcess HUD-less submission (exact Unity HDRP call sequence)
-        Somnium_SubmitHudLessColor(sub.frameId, hudLessOut.Get(), displayW, displayH);
+        if (Somnium_SubmitHudLessColor(sub.frameId, hudLessOut.Get(), displayW, displayH) != 0) return 7;
 
         // Simulate Unity leaving SwapChain backbuffer bound on OM when Present() runs
         ID3D11RenderTargetView* bbRtvs[1] = { bbRtv.Get() };
@@ -903,7 +951,7 @@ int main(int argc, char** argv)
             sub.preExposure = 1.0f;
             sub.flags = SOMNIUM_FRAME_DEPTH_INVERTED | SOMNIUM_FRAME_ENABLE_FRAME_GENERATION | SOMNIUM_FRAME_FG_HUDLESS;
             Somnium_SubmitFrame(&sub);
-            Somnium_SubmitHudLessColor(sub.frameId, hudLessOut.Get(), displayW, displayH);
+            if (Somnium_SubmitHudLessColor(sub.frameId, hudLessOut.Get(), displayW, displayH) != 0) return 7;
             swapChain->Present(0, 0);
         }
         QueryPerformanceCounter(&tEnd);

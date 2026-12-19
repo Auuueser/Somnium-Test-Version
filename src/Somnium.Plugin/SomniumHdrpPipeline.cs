@@ -50,6 +50,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private readonly SomniumResolutionController _resController;
     private readonly SomniumHudPresenter _hudPresenter = new();
     private readonly FrameStateTracker _frameTracker = new();
+    private readonly RenderGuard _guard = new();
+    public string? RenderFailure => _guard.Failure;
 
     private SomniumSettings _settings = new();
     private GameObject? _volumeHost;
@@ -167,6 +169,15 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
     public void Install(SomniumSettings initialSettings)
     {
+        if (!_native.TryGetRuntimeStatus(out var status) || status.AbiVersion != SomniumConstants.NativeAbiVersion ||
+            ((SomniumStatusFlags)status.StatusFlags & SomniumStatusFlags.FfxLoaderLoaded) == 0)
+            _guard.Fail("Somnium.Native or AMD runtime unavailable");
+        else
+            CheckRenderHealth();
+
+        if (_guard.Failure != null)
+            _logger.LogWarning($"Somnium disabled for this session. {_guard.Failure}. Using game rendering.");
+        _guard.Apply(initialSettings);
         _settings = initialSettings;
         EnsureCustomPassVolumes();
 
@@ -187,8 +198,22 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         _logger.LogInfo("Somnium HDRP 14 pipeline hooks installed.");
     }
 
+    private void CheckRenderHealth()
+    {
+        if (_guard.Failure != null) return;
+        int error = _native.ReadRenderHealth(out ulong submitted);
+        _guard.Observe(error, submitted);
+    }
+
+    private void SkipOutput(string reason)
+    {
+        _hudPresenter.Restore();
+        _guard.Miss(reason);
+    }
+
     public void UpdateSettings(SomniumSettings settings)
     {
+        _guard.Apply(settings);
         _settings = settings;
         _frameTracker.ForceReset();
 
@@ -224,6 +249,18 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     {
         if (_disposed)
             return;
+
+        // Restore texture sizes only here, never inside an active HDRP render pass.
+        if (_settings.Enabled)
+        {
+            CheckRenderHealth();
+            if (_guard.Failure != null)
+            {
+                _logger.LogWarning($"Somnium disabled for this session. {_guard.Failure}. Restoring game rendering.");
+                UpdateSettings(_settings);
+                return;
+            }
+        }
 
         if (!_settings.Enabled)
         {
@@ -653,6 +690,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
     private void RestoreCameraOverrides()
     {
+        if (_jitterActiveThisFrame && _boundCamera != null)
+            RestoreJitterProjectionState(_boundCamera, HDCamera.GetOrCreate(_boundCamera, 0));
         if (_cameraSettingsModified && _boundCameraData != null)
         {
             try
@@ -847,7 +886,10 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         RenderTexture? depthRt = ctx.cameraDepthBuffer?.rt;
         RenderTexture? mvRt = ctx.cameraMotionVectorsBuffer?.rt;
         if (colorRt == null || depthRt == null || mvRt == null)
+        {
+            if (runUpscale) SkipOutput("Missing camera inputs");
             return;
+        }
 
         int renderW = ctx.hdCamera.actualWidth;
         int renderH = ctx.hdCamera.actualHeight;
@@ -862,7 +904,10 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         _lastMotionVectorsEnabled = ctx.hdCamera.frameSettings.IsEnabled(FrameSettingsField.MotionVectors);
 
         if (runUpscale && !EnsureUpscaleOutput(outW, outH))
+        {
+            SkipOutput("Cannot allocate upscale output");
             return;
+        }
 
         // In Native DX11 + Sidecar DX12 mode, pass HDRP's non-MSAA color/depth/MV textures DIRECTLY to
         // EventDispatchUpscale (eliminates 3 redundant full GPU texture copies + ~100 MB VRAM, including
@@ -893,6 +938,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
                 !EnsureMatchingStage(ref _depthStage, depthRt, "Somnium_DepthStage") ||
                 !EnsureMatchingStageSized(ref _mvStage, mvRt, mvCopyW, mvCopyH, "Somnium_MvStage"))
             {
+                if (runUpscale) SkipOutput("Cannot allocate camera buffers");
                 return;
             }
 
@@ -1033,14 +1079,26 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             ctx.cmd.IssuePluginEventAndData(_native.RenderEventFunc, NativeBridge.EventFinishUpscale, IntPtr.Zero);
         }
 
+        if (_dispatchedUpscaleThisFrame)
+            _guard.QueuedUpscale();
+
         RenderTexture? hudLessSource = null;
         int outW = _lastOutputW;
         int outH = _lastOutputH;
+
+        if (_dispatchedUpscaleThisFrame && !_guard.CanPresent)
+        {
+            // Unity executes the native callback asynchronously. Keep the game image
+            // for the first frame(s) after allocating or resizing an output texture.
+            _hudPresenter.Restore();
+            return;
+        }
 
         if (_dispatchedUpscaleThisFrame && _upscaleOutputRt != null && _upscaleOutputRt.IsCreated())
         {
             if (TryRunPrivateHdrpUberPost(ctx, _upscaleOutputRt, out RenderTexture? displayRt) && displayRt != null)
             {
+                _guard.Presented();
                 _hudPresenter.Present(displayRt);
                 hudLessSource = displayRt;
                 outW = displayRt.width;
@@ -1053,7 +1111,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             }
             else
             {
-                _hudPresenter.Restore();
+                SkipOutput("HDRP display transform unavailable");
             }
         }
         else
@@ -1326,6 +1384,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             Object.Destroy(rt);
             return false;
         }
+        _guard.BeginOutput(_frameTracker.FrameId + 1);
         _upscaleOutputRt = rt;
         return true;
     }

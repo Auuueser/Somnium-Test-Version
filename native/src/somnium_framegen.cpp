@@ -57,7 +57,7 @@ bool FsrFrameGenEngine::EnsureCommandObjects()
     }
     if (FAILED(device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAllocators_[0].Get(), nullptr, IID_PPV_ARGS(&cmdList_))))
         return false;
-    cmdList_->Close();
+    if (FAILED(cmdList_->Close())) return false;
 
     if (FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence_))))
         return false;
@@ -65,19 +65,9 @@ bool FsrFrameGenEngine::EnsureCommandObjects()
     return fenceEvent_ != nullptr;
 }
 
-void FsrFrameGenEngine::WaitForGpuIdle()
+bool FsrFrameGenEngine::WaitForGpuIdle()
 {
-    if (!queue_ || !fence_ || !fenceEvent_)
-        return;
-    const uint64_t val = ++fenceValue_;
-    if (SUCCEEDED(queue_->Signal(fence_.Get(), val)))
-    {
-        if (fence_->GetCompletedValue() < val)
-        {
-            fence_->SetEventOnCompletion(val, fenceEvent_);
-            WaitForSingleObject(fenceEvent_, 2000);
-        }
-    }
+    return WaitForQueue(queue_, fence_.Get(), fenceEvent_, fenceValue_, __FUNCTION__);
 }
 
 bool FsrFrameGenEngine::CreateSwapChainForHwnd(
@@ -126,11 +116,13 @@ bool FsrFrameGenEngine::CreateSwapChainForHwnd(
 
     if (rc != FFX_API_RETURN_OK || !fgSwapChainContext_ || !rawSwapChain)
     {
+        unsupported_.store(NoCompatibleProvider(rc));
         LogWarn("FsrFrameGen: failed to create FSR 3 FG SwapChain (rc=%u). Falling back to standard DX12 SwapChain.", rc);
         fgSwapChainContext_ = nullptr;
         return false;
     }
 
+    unsupported_.store(false);
     outSwapChain.Attach(rawSwapChain);
     fgSwapChainRaw_ = rawSwapChain;
     LogInfo("FSR 3 Frame Generation SwapChain created (%ux%u, fmt=%u, buffers=%u).",
@@ -189,7 +181,7 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
         return true;
     }
 
-    DestroyFrameGenContext();
+    if (!DestroyFrameGenContext()) return false;
 
     ffxCreateContextDescFrameGeneration fgDesc{};
     fgDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
@@ -232,12 +224,14 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
 
     if (rc != FFX_API_RETURN_OK || !fgContext_)
     {
+        unsupported_.store(NoCompatibleProvider(rc));
         LogError("FsrFrameGen: ffxCreateContext failed rc=%u (%ux%u, fmt=%u)",
             rc, displayW, displayH, static_cast<unsigned>(backBufferFormat));
         fgContext_ = nullptr;
         return false;
     }
 
+    unsupported_.store(false);
     displayW_ = displayW;
     displayH_ = displayH;
     maxRenderW_ = fgDesc.maxRenderSize.width;
@@ -263,7 +257,7 @@ bool FsrFrameGenEngine::EnsureFrameGenContext(
     return true;
 }
 
-void FsrFrameGenEngine::DestroyFrameGenContext()
+bool FsrFrameGenEngine::DestroyFrameGenContext()
 {
     if (fgContext_ && fgSwapChainRaw_ && ffx_ && ffx_->configure)
     {
@@ -285,12 +279,12 @@ void FsrFrameGenEngine::DestroyFrameGenContext()
         disableCfg.frameID = ++fgFrameId_;
         ffx_->configure(&fgContext_, &disableCfg.header);
     }
-    WaitForGpuIdle();
+    if (!WaitForGpuIdle()) return false;
     if (fgSwapChainContext_ && ffx_ && ffx_->dispatch)
     {
         ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 waitDesc{};
         waitDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
-        ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header);
+        if (!CheckGpu(ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header) == FFX_API_RETURN_OK, __FUNCTION__)) return false;
     }
     if (fgContext_ && ffx_ && ffx_->destroyContext)
     {
@@ -298,12 +292,13 @@ void FsrFrameGenEngine::DestroyFrameGenContext()
         fgContext_ = nullptr;
     }
     activeGenerating_.store(false, std::memory_order_release);
+    return true;
 }
 
-void FsrFrameGenEngine::OnBeforeResize()
+bool FsrFrameGenEngine::OnBeforeResize()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    DestroyFrameGenContext();
+    if (!DestroyFrameGenContext()) return false;
     for (uint32_t i = 0; i < kFgRingSize; ++i)
         hudLessCopies_[i].Reset();
     hudLessCopyW_ = hudLessCopyH_ = 0;
@@ -317,12 +312,13 @@ void FsrFrameGenEngine::OnBeforeResize()
     preparedFgFrameId_ = 0;
     wasEnabledLastPresent_ = false;
     pendingReset_.store(true, std::memory_order_release);
+    return true;
 }
 
-void FsrFrameGenEngine::Shutdown()
+bool FsrFrameGenEngine::Shutdown()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    DestroyFrameGenContext();
+    if (!DestroyFrameGenContext()) return false;
 
     if (fgSwapChainContext_ && ffx_ && ffx_->destroyContext)
     {
@@ -347,6 +343,7 @@ void FsrFrameGenEngine::Shutdown()
         CloseHandle(fenceEvent_);
         fenceEvent_ = nullptr;
     }
+    return true;
 }
 
 void FsrFrameGenEngine::SetUserState(bool enabled, uint32_t debugFlags)
@@ -570,12 +567,12 @@ void FsrFrameGenEngine::SubmitHudLessColor(
     }
     if (!hudLessCopies_[0] || hudLessCopyW_ != copyW || hudLessCopyH_ != copyH || hudLessCopyFormat_ != concreteFormat)
     {
-        WaitForGpuIdle();
+        if (!WaitForGpuIdle()) { returnResource(nullptr, 0); return; }
         if (fgSwapChainContext_ && ffx_ && ffx_->dispatch)
         {
             ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 waitDesc{};
             waitDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
-            ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header);
+            if (!CheckGpu(ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header) == FFX_API_RETURN_OK, __FUNCTION__)) { returnResource(nullptr, 0); return; }
         }
         for (uint32_t i = 0; i < kFgRingSize; ++i)
             hudLessCopies_[i].Reset();
@@ -621,14 +618,10 @@ void FsrFrameGenEngine::SubmitHudLessColor(
 
     const uint32_t cmdSlot = ringSlot_;
     ringSlot_ = (ringSlot_ + 1) % kFgRingSize;
-    if (slotFenceValues_[cmdSlot] > 0 && fence_->GetCompletedValue() < slotFenceValues_[cmdSlot])
-    {
-        fence_->SetEventOnCompletion(slotFenceValues_[cmdSlot], fenceEvent_);
-        WaitForSingleObject(fenceEvent_, 2000);
-    }
-
-    cmdAllocators_[cmdSlot]->Reset();
-    cmdList_->Reset(cmdAllocators_[cmdSlot].Get(), nullptr);
+    if (!CheckGpu(FenceReached(fence_.Get(), fenceEvent_, slotFenceValues_[cmdSlot]) &&
+        SUCCEEDED(cmdAllocators_[cmdSlot]->Reset()) &&
+        SUCCEEDED(cmdList_->Reset(cmdAllocators_[cmdSlot].Get(), nullptr)), __FUNCTION__))
+        { returnResource(nullptr, 0); return; }
 
     D3D12_RESOURCE_BARRIER barriers[2]{};
     barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -664,21 +657,23 @@ void FsrFrameGenEngine::SubmitHudLessColor(
     barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
     cmdList_->ResourceBarrier(2, barriers);
 
-    cmdList_->Close();
+    if (!CheckGpu(SUCCEEDED(cmdList_->Close()), __FUNCTION__))
+    {
+        returnResource(nullptr, 0);
+        return;
+    }
     ID3D12CommandList* lists[] = { cmdList_.Get() };
     queue_->ExecuteCommandLists(1, lists);
 
     const uint64_t signalVal = ++fenceValue_;
     HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
-    slotFenceValues_[cmdSlot] = SUCCEEDED(sigHr) ? signalVal : 0;
-
-    if (SomniumRuntime::Instance().IsSyncGpuForced() && SUCCEEDED(sigHr) && fence_->GetCompletedValue() < signalVal)
-    {
-        fence_->SetEventOnCompletion(signalVal, fenceEvent_);
-        WaitForSingleObject(fenceEvent_, 2000);
-    }
-
-    returnResource(SUCCEEDED(sigHr) ? fence_.Get() : nullptr, SUCCEEDED(sigHr) ? signalVal : 0);
+    slotFenceValues_[cmdSlot] = SUCCEEDED(sigHr) ? signalVal : UINT64_MAX;
+    // Never tell D3D11 to wait on a signal the queue rejected.
+    if (FAILED(sigHr)) WaitForGpuIdle();
+    returnResource(SUCCEEDED(sigHr) ? fence_.Get() : nullptr, signalVal);
+    if (!CheckGpu(SUCCEEDED(sigHr) && (!SomniumRuntime::Instance().IsSyncGpuForced() ||
+        FenceReached(fence_.Get(), fenceEvent_, signalVal)), __FUNCTION__))
+        return;
 
     hudLessLatestSlot_ = copySlot;
     lastHudLessUnityFrameId_ = frameId;
@@ -714,12 +709,12 @@ bool FsrFrameGenEngine::SubmitHudLessColorFromD3D12(
 
     if (!hudLessCopies_[0] || hudLessCopyW_ != copyW || hudLessCopyH_ != copyH || hudLessCopyFormat_ != concreteFormat)
     {
-        WaitForGpuIdle();
+        if (!WaitForGpuIdle()) return false;
         if (fgSwapChainContext_ && ffx_ && ffx_->dispatch)
         {
             ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 waitDesc{};
             waitDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
-            ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header);
+            if (!CheckGpu(ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header) == FFX_API_RETURN_OK, __FUNCTION__)) return false;
         }
         for (uint32_t i = 0; i < kFgRingSize; ++i)
             hudLessCopies_[i].Reset();
@@ -764,14 +759,10 @@ bool FsrFrameGenEngine::SubmitHudLessColorFromD3D12(
 
     const uint32_t cmdSlot = ringSlot_;
     ringSlot_ = (ringSlot_ + 1) % kFgRingSize;
-    if (slotFenceValues_[cmdSlot] > 0 && fence_->GetCompletedValue() < slotFenceValues_[cmdSlot])
-    {
-        fence_->SetEventOnCompletion(slotFenceValues_[cmdSlot], fenceEvent_);
-        WaitForSingleObject(fenceEvent_, 2000);
-    }
-
-    cmdAllocators_[cmdSlot]->Reset();
-    cmdList_->Reset(cmdAllocators_[cmdSlot].Get(), nullptr);
+    if (!CheckGpu(FenceReached(fence_.Get(), fenceEvent_, slotFenceValues_[cmdSlot]) &&
+        SUCCEEDED(cmdAllocators_[cmdSlot]->Reset()) &&
+        SUCCEEDED(cmdList_->Reset(cmdAllocators_[cmdSlot].Get(), nullptr)), __FUNCTION__))
+        return false;
 
     D3D12_RESOURCE_BARRIER barriers[2]{};
     barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -806,19 +797,16 @@ bool FsrFrameGenEngine::SubmitHudLessColorFromD3D12(
     barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
     cmdList_->ResourceBarrier(2, barriers);
 
-    cmdList_->Close();
+    if (!CheckGpu(SUCCEEDED(cmdList_->Close()), __FUNCTION__)) return false;
     ID3D12CommandList* lists[] = { cmdList_.Get() };
     queue_->ExecuteCommandLists(1, lists);
 
     const uint64_t signalVal = ++fenceValue_;
     HRESULT sigHr = queue_->Signal(fence_.Get(), signalVal);
-    slotFenceValues_[cmdSlot] = SUCCEEDED(sigHr) ? signalVal : 0;
-
-    if (SomniumRuntime::Instance().IsSyncGpuForced() && SUCCEEDED(sigHr) && fence_->GetCompletedValue() < signalVal)
-    {
-        fence_->SetEventOnCompletion(signalVal, fenceEvent_);
-        WaitForSingleObject(fenceEvent_, 2000);
-    }
+    slotFenceValues_[cmdSlot] = SUCCEEDED(sigHr) ? signalVal : UINT64_MAX;
+    if (!CheckGpu(SUCCEEDED(sigHr) && (!SomniumRuntime::Instance().IsSyncGpuForced() ||
+        FenceReached(fence_.Get(), fenceEvent_, signalVal)), __FUNCTION__))
+        return false;
 
     hudLessLatestSlot_ = copySlot;
     lastHudLessUnityFrameId_ = frameId;
@@ -857,24 +845,25 @@ bool FsrFrameGenEngine::RegisterExternalHudLessResource(
     return true;
 }
 
-void FsrFrameGenEngine::ClearExternalHudLessResource()
+bool FsrFrameGenEngine::ClearExternalHudLessResource()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!externalHudLessRes_)
-        return;
+        return true;
 
-    WaitForGpuIdle();
+    if (!WaitForGpuIdle()) return false;
     if (fgSwapChainContext_ && ffx_ && ffx_->dispatch)
     {
         ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 waitDesc{};
         waitDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
-        ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header);
+        if (!CheckGpu(ffx_->dispatch(&fgSwapChainContext_, &waitDesc.header) == FFX_API_RETURN_OK, __FUNCTION__)) return false;
     }
     externalHudLessRes_ = nullptr;
     externalHudLessW_ = 0;
     externalHudLessH_ = 0;
     externalHudLessFormat_ = DXGI_FORMAT_UNKNOWN;
     hasValidHudLessCopy_ = (hudLessCopies_[hudLessLatestSlot_] != nullptr);
+    return true;
 }
 
 namespace {
@@ -1022,6 +1011,7 @@ void FsrFrameGenEngine::ConfigureForPresent(
     // Never feed a missing/stale frameID into FG interpolation (prevents corrupted optical flow / black blocks).
     const bool preparedForThisFrame = (preparedFgFrameId_ == fgFrameId_);
     const bool enableNow =
+        SomniumRuntime::Instance().RenderError() == 0 &&
         userEnabled_ &&
         frameRequestedFg_ &&
         fgContext_ != nullptr &&

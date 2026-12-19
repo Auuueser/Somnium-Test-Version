@@ -475,41 +475,28 @@ struct SomniumRuntime::Dx11Sidecar
     bool failedPermanently = false;
     bool loggedFirstDescs = false;
 
-    void WaitDx12FenceCpu(uint64_t targetVal)
+    bool WaitDx12FenceCpu(uint64_t targetVal)
     {
-        if (targetVal == 0 || !sharedFence12 || !fenceEvent)
-            return;
-        if (sharedFence12->GetCompletedValue() < targetVal)
-        {
-            if (SUCCEEDED(sharedFence12->SetEventOnCompletion(targetVal, fenceEvent)))
-            {
-                WaitForSingleObject(fenceEvent, 2000);
-            }
-        }
+        return CheckGpu(FenceReached(sharedFence12.Get(), fenceEvent, targetVal), __FUNCTION__);
     }
 
-    void WaitIdle()
+    bool WaitIdle()
     {
-        if (pendingDx12WaitVal > 0 && ctx11_4 && sharedFence11)
-        {
-            ctx11_4->Wait(sharedFence11.Get(), pendingDx12WaitVal);
-            pendingDx12WaitVal = 0;
-            pendingUnityOutput.Reset();
-        }
-        if (lastDx12DoneVal > 0)
-            WaitDx12FenceCpu(lastDx12DoneVal);
-        if (lastCopyBackVal > 0)
-            WaitDx12FenceCpu(lastCopyBackVal);
-        // Also drain any pending native DX11 copies touching shared textures (cold path: resize / shutdown only)
+        // Do not advance the shared fence on DX11 until all preceding DX12 work
+        // is confirmed complete, including a pending deferred output.
+        if (!WaitDx12FenceCpu(lastDx12DoneVal) || !WaitDx12FenceCpu(lastCopyBackVal))
+            return false;
+        pendingDx12WaitVal = 0;
+        pendingUnityOutput.Reset();
         if (ctx11 && ctx11_4 && sharedFence11 && sharedFence12 && fenceEvent)
         {
             const uint64_t drainVal = ++fenceVal;
-            if (SUCCEEDED(ctx11_4->Signal(sharedFence11.Get(), drainVal)))
-            {
-                ctx11->Flush();
-                WaitDx12FenceCpu(drainVal);
-            }
+            if (!CheckGpu(SUCCEEDED(ctx11_4->Signal(sharedFence11.Get(), drainVal)), __FUNCTION__))
+                return false;
+            ctx11->Flush();
+            return WaitDx12FenceCpu(drainVal);
         }
+        return !initialized;
     }
 
     bool CompileComputeShader(const char* hlsl, const char* sourceName, ComPtr<ID3D11ComputeShader>& outCs)
@@ -883,9 +870,9 @@ struct SomniumRuntime::Dx11Sidecar
         return true;
     }
 
-    void Shutdown()
+    bool Shutdown()
     {
-        WaitIdle();
+        if (!WaitIdle()) return false;
         cachedOpaqueSlotSrv.Reset();
         cachedOpaqueSlotRaw = nullptr;
         cachedColorSlotSrv.Reset();
@@ -934,6 +921,7 @@ struct SomniumRuntime::Dx11Sidecar
         dev11_5.Reset();
         dev11.Reset();
         initialized = false;
+        return true;
     }
 };
 
@@ -1002,7 +990,7 @@ bool SomniumRuntime::EnsureDx11SidecarReady(ID3D11Device* dev11, ID3D11DeviceCon
     d3d12DebugEnabled_ = debugLayerActive;
 
     HRESULT hr = D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&s->dev12));
-    if (FAILED(hr) || !s->dev12)
+    if (!CheckFsrDevice(hr, s->dev12.Get()) || FAILED(hr) || !s->dev12)
     {
         LogError("Dx11Sidecar: D3D12CreateDevice failed hr=0x%08X", static_cast<unsigned>(hr));
         s->failedPermanently = true;
@@ -1060,7 +1048,7 @@ bool SomniumRuntime::EnsureDx11SidecarReady(ID3D11Device* dev11, ID3D11DeviceCon
         s->failedPermanently = true;
         return false;
     }
-    s->cmdList->Close();
+    if (FAILED(s->cmdList->Close())) return false;
 
     hr = s->dev12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&s->sharedFence12));
     if (FAILED(hr) || !s->sharedFence12)
@@ -1135,15 +1123,15 @@ bool SomniumRuntime::EnsureDx11SidecarReady(ID3D11Device* dev11, ID3D11DeviceCon
     return true;
 }
 
-void SomniumRuntime::ShutdownDx11Sidecar()
+bool SomniumRuntime::ShutdownDx11Sidecar()
 {
     if (dx11Sidecar_)
     {
-        frameGen_.ClearExternalHudLessResource();
-        dx11Sidecar_->Shutdown();
+        if (!frameGen_.ClearExternalHudLessResource() || !dx11Sidecar_->Shutdown()) return false;
         delete dx11Sidecar_;
         dx11Sidecar_ = nullptr;
     }
+    return true;
 }
 
 int32_t SomniumRuntime::SubmitHudLessViaDx11SidecarLocked(
@@ -1177,8 +1165,7 @@ int32_t SomniumRuntime::SubmitHudLessViaDx11SidecarLocked(
 
     if (!allHudLessMatch)
     {
-        frameGen_.ClearExternalHudLessResource();
-        s->WaitIdle();
+        if (!frameGen_.ClearExternalHudLessResource() || !s->WaitIdle()) return -6;
         for (uint32_t i = 0; i < Dx11Sidecar::kHudLessRingSize; ++i)
             s->hudLessSlots[i].Reset();
         s->hudLessWriteSlot = 0;
@@ -1257,7 +1244,7 @@ int32_t SomniumRuntime::FinishUpscale()
 
     if (s->pendingDx12WaitVal > 0)
     {
-        s->ctx11_4->Wait(s->sharedFence11.Get(), s->pendingDx12WaitVal);
+        if (!CheckGpu(SUCCEEDED(s->ctx11_4->Wait(s->sharedFence11.Get(), s->pendingDx12WaitVal)), __FUNCTION__)) return -6;
         if (s->pendingUnityOutput && s->outputSlot.tex11)
         {
             s->ctx11->CopySubresourceRegion(
@@ -1284,6 +1271,8 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
         submission->motionVectorTexture != nullptr &&
         ((submission->flags & SOMNIUM_FRAME_ENABLE_FRAME_GENERATION) != 0);
 
+    if (submission->upscaleOutputTexture && !wantUpscale)
+        return -4;
     if (!wantUpscale && !wantFgInput)
         return 0;
 
@@ -1303,7 +1292,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
             probeTex->GetDevice(&probedDev);
         if (!EnsureDx11SidecarReady(probedDev.Get(), nullptr))
         {
-            lastErrorCode_.store(-5, std::memory_order_relaxed);
+            ReportRenderFailure(-5);
             return -5;
         }
     }
@@ -1311,7 +1300,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     auto* s = dx11Sidecar_;
     if (s->failedPermanently)
     {
-        lastErrorCode_.store(-5, std::memory_order_relaxed);
+        ReportRenderFailure(-5);
         return -5;
     }
 
@@ -1346,13 +1335,14 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
         {
             upscaleFailed = true;
             upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-            lastErrorCode_.store(-4, std::memory_order_relaxed);
+            ReportRenderFailure(-4);
         }
     }
 
     uint64_t targetFgFrameId = 0;
     const bool fgPrepared = frameGen_.BeginPrepareFrame(*submission, targetFgFrameId);
 
+    if (RenderError()) return RenderError();
     if (!upscalePrepared && !fgPrepared)
     {
         return upscaleFailed ? -4 : 0;
@@ -1398,7 +1388,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     // Guard: if previous frame used deferred copyback and skipped AfterPostProcess, wait on GPU before touching shared slots!
     if (s->pendingDx12WaitVal > 0)
     {
-        s->ctx11_4->Wait(s->sharedFence11.Get(), s->pendingDx12WaitVal);
+        if (!CheckGpu(SUCCEEDED(s->ctx11_4->Wait(s->sharedFence11.Get(), s->pendingDx12WaitVal)), __FUNCTION__)) return -6;
         s->pendingDx12WaitVal = 0;
         s->pendingUnityOutput.Reset();
     }
@@ -1407,7 +1397,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     // preserving full CPU/GPU overlap while GPU-side ctx11_4->Wait(sharedFence11, dx12DoneVal) strictly
     // orders every shared texture access on the GPU without stalling Unity's RenderThread!
     const uint32_t cmdSlot = s->cmdRingSlot;
-    s->WaitDx12FenceCpu(s->cmdFenceVals[cmdSlot]);
+    if (!s->WaitDx12FenceCpu(s->cmdFenceVals[cmdSlot])) return -6;
 
     bool needResizeWait = false;
     if (upscalePrepared)
@@ -1428,7 +1418,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     }
     if (needResizeWait)
     {
-        s->WaitIdle();
+        if (!s->WaitIdle()) return -6;
     }
 
     if (upscalePrepared)
@@ -1439,7 +1429,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
             !s->outputSlot.Ensure(s->dev12.Get(), s->dev11_5.Get(), outDesc.Width, outDesc.Height, outFmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, false, "output"))
         {
             upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-            lastErrorCode_.store(-4, std::memory_order_relaxed);
+            ReportRenderFailure(-4);
             return -4;
         }
     }
@@ -1517,7 +1507,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
                 if (!s->CopyOrExtractDepth(unityDepth, depthDesc, submission->renderWidth, submission->renderHeight))
                 {
                     upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-                    lastErrorCode_.store(-4, std::memory_order_relaxed);
+                    ReportRenderFailure(-4);
                     return -4;
                 }
                 fgInputsReady = s->FlipDepthAndMvForFg(unityDepth, depthDesc, unityMv, mvDesc, submission->renderWidth, submission->renderHeight);
@@ -1528,7 +1518,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
             if (!s->CopyOrExtractDepth(unityDepth, depthDesc, submission->renderWidth, submission->renderHeight))
             {
                 upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-                lastErrorCode_.store(-4, std::memory_order_relaxed);
+                ReportRenderFailure(-4);
                 return -4;
             }
             if (fgPrepared && fgSlotsReady)
@@ -1561,16 +1551,16 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
             upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
         if (fgPrepared)
             frameGen_.EndPrepareFrame(submission->frameId, targetFgFrameId, false);
-        lastErrorCode_.store(-4, std::memory_order_relaxed);
+        ReportRenderFailure(-4);
         return -4;
     }
     s->ctx11->Flush();
 
     // 2. Sidecar DX12 waits on GPU for DX11 copy/flip, then runs FSR Upscaler + FSR 3 FG PrepareV2!
-    s->queue12->Wait(s->sharedFence12.Get(), dx11ReadyVal);
-
-    s->cmdAllocs[cmdSlot]->Reset();
-    s->cmdList->Reset(s->cmdAllocs[cmdSlot].Get(), nullptr);
+    if (!CheckGpu(SUCCEEDED(s->queue12->Wait(s->sharedFence12.Get(), dx11ReadyVal)) &&
+        SUCCEEDED(s->cmdAllocs[cmdSlot]->Reset()) &&
+        SUCCEEDED(s->cmdList->Reset(s->cmdAllocs[cmdSlot].Get(), nullptr)), __FUNCTION__))
+        return -6;
 
     D3D12_RESOURCE_BARRIER preBarriers[10]{};
     UINT preCount = 0;
@@ -1649,14 +1639,14 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
         }
         s->cmdList->ResourceBarrier(preCount, postBarriers);
     }
-    s->cmdList->Close();
+    if (!CheckGpu(SUCCEEDED(s->cmdList->Close()), __FUNCTION__)) return -6;
 
     if (!upscaleRecorded && !fgRecorded)
     {
         if (upscalePrepared)
         {
             upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-            lastErrorCode_.store(-4, std::memory_order_relaxed);
+            ReportRenderFailure(-4);
         }
         if (fgPrepared)
             frameGen_.EndPrepareFrame(submission->frameId, targetFgFrameId, false);
@@ -1670,12 +1660,13 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     hr = s->queue12->Signal(s->sharedFence12.Get(), dx12DoneVal);
     if (FAILED(hr))
     {
+        s->lastDx12DoneVal = UINT64_MAX; // no safe completion point for the submitted list
         LogError("Dx11Sidecar: DX12 Signal failed hr=0x%08X", static_cast<unsigned>(hr));
         if (upscalePrepared)
             upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
         if (fgPrepared)
             frameGen_.EndPrepareFrame(submission->frameId, targetFgFrameId, false);
-        lastErrorCode_.store(-4, std::memory_order_relaxed);
+        ReportRenderFailure(-4);
         return -4;
     }
     s->lastDx12DoneVal = dx12DoneVal;
@@ -1697,7 +1688,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     }
     else
     {
-        s->ctx11_4->Wait(s->sharedFence11.Get(), dx12DoneVal);
+        if (!CheckGpu(SUCCEEDED(s->ctx11_4->Wait(s->sharedFence11.Get(), dx12DoneVal)), __FUNCTION__)) return -6;
         if (upscaleRecorded)
         {
             s->ctx11->CopySubresourceRegion(
@@ -1707,10 +1698,10 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
             if (forceSyncGpu_)
             {
                 const uint64_t copyBackVal = ++s->fenceVal;
-                s->ctx11_4->Signal(s->sharedFence11.Get(), copyBackVal);
+                if (!CheckGpu(SUCCEEDED(s->ctx11_4->Signal(s->sharedFence11.Get(), copyBackVal)), __FUNCTION__)) return -6;
                 s->lastCopyBackVal = copyBackVal;
                 s->ctx11->Flush();
-                s->WaitDx12FenceCpu(copyBackVal);
+                if (!s->WaitDx12FenceCpu(copyBackVal)) return -6;
             }
         }
     }
@@ -1725,7 +1716,7 @@ int32_t SomniumRuntime::SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* 
     else if (upscalePrepared)
     {
         upscaleFailureCount_.fetch_add(1, std::memory_order_relaxed);
-        lastErrorCode_.store(-4, std::memory_order_relaxed);
+        ReportRenderFailure(-4);
         upscaleFailed = true;
     }
 

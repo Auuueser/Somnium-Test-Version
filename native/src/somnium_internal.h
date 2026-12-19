@@ -6,6 +6,7 @@
 #include <d3d11on12.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
+#include "somnium_fence.h"
 #include <wrl/client.h>
 
 #include <ffx_api.h>
@@ -81,6 +82,12 @@ private:
 };
 
 // FSR 3.1.x / 4.x Super Resolution engine
+inline bool NoCompatibleProvider(ffxReturnCode_t result)
+{
+    return result == FFX_API_RETURN_NO_PROVIDER ||
+        result == FFX_API_RETURN_PROVIDER_NO_SUPPORT_NEW_DESCTYPE;
+}
+
 class FsrUpscalerEngine
 {
 public:
@@ -88,8 +95,9 @@ public:
     ~FsrUpscalerEngine() = default; // Explicit Shutdown() avoids Windows loader-lock deadlock during process exit
 
     bool Initialize(ID3D12Device* device, ID3D12CommandQueue* queue, const FfxFunctions* ffx);
-    void Shutdown();
+    bool Shutdown();
 
+    uint32_t CompatibilityFlags() const { return compatibilityFlags_.load(); }
     bool IsReady() const { return context_ != nullptr; }
     bool GetJitterPhaseCount(uint32_t renderW, uint32_t displayW, int32_t& outPhases);
     bool GetJitterOffset(int32_t index, int32_t phaseCount, float& outX, float& outY);
@@ -120,7 +128,7 @@ private:
     bool EnsureContext(uint32_t maxRenderW, uint32_t maxRenderH, uint32_t maxOutW, uint32_t maxOutH, uint32_t flags, bool preferFsr4);
     bool EnsureReactiveMask(uint32_t width, uint32_t height);
     bool EnsureFence();
-    void WaitForGpuIdle();
+    bool WaitForGpuIdle();
 
     ID3D12Device* device_ = nullptr;
     ID3D12CommandQueue* queue_ = nullptr;
@@ -133,6 +141,7 @@ private:
     uint32_t ctxMaxOutH_ = 0;
     uint32_t ctxFlags_ = 0;
     bool ctxPreferFsr4_ = false;
+    std::atomic<uint32_t> compatibilityFlags_{ 0 };
 
     uint32_t versionMajor_ = 0;
     uint32_t versionMinor_ = 0;
@@ -181,8 +190,8 @@ public:
         bool depthInfinite,
         bool mvJittered);
 
-    void OnBeforeResize();
-    void Shutdown();
+    bool OnBeforeResize();
+    bool Shutdown();
 
     // Update requested flags and ensure FG context BEFORE opening the shared submission command list.
     // Returns true if RecordPrepareFrame should be invoked for this submission.
@@ -225,7 +234,7 @@ public:
         uint32_t height,
         DXGI_FORMAT concreteFormat);
 
-    void ClearExternalHudLessResource();
+    bool ClearExternalHudLessResource();
 
     void SetUserState(bool enabled, uint32_t debugFlags);
 
@@ -236,6 +245,7 @@ public:
         uint32_t displayH,
         DXGI_FORMAT backBufferFormat);
 
+    bool IsUnsupported() const { return unsupported_.load(); }
     bool IsSwapChainWrapped() const { return fgSwapChainContext_ != nullptr; }
     bool IsContextReady() const { return fgContext_ != nullptr; }
     bool IsActivelyGenerating() const { return activeGenerating_.load(std::memory_order_acquire); }
@@ -255,14 +265,15 @@ private:
     static ffxReturnCode_t FrameGenDispatchCallback(ffxDispatchDescFrameGeneration* params, void* userCtx);
 
     bool EnsureCommandObjects();
-    void WaitForGpuIdle();
-    void DestroyFrameGenContext();
+    bool WaitForGpuIdle();
+    bool DestroyFrameGenContext();
 
     ID3D12Device* device_ = nullptr;
     ID3D12CommandQueue* queue_ = nullptr;
     const FfxFunctions* ffx_ = nullptr;
     AntiLag2Controller* antiLag2_ = nullptr;
 
+    std::atomic<bool> unsupported_{ false };
     ffxContext fgSwapChainContext_ = nullptr;
     ffxContext fgContext_ = nullptr;
     IDXGISwapChain4* fgSwapChainRaw_ = nullptr;
@@ -371,6 +382,13 @@ public:
         DXGI_SWAP_CHAIN_DESC* desc,
         IDXGISwapChain** outSwapChain);
 
+    void ReportRenderFailure(int32_t code)
+    {
+        int32_t expected = 0;
+        if (lastErrorCode_.compare_exchange_strong(expected, code))
+            LogError("Somnium rendering suspended after error %d. Restart the game to retry.", code);
+    }
+    int32_t RenderError() const { return lastErrorCode_.load(); }
     int32_t GetRuntimeStatus(SomniumRuntimeStatus* outStatus);
     int32_t GetJitterPhaseCount(uint32_t renderW, uint32_t displayW, int32_t* outPhases);
     int32_t GetJitterOffset(int32_t index, int32_t phaseCount, float* outX, float* outY);
@@ -401,9 +419,11 @@ public:
 private:
     SomniumRuntime() = default;
     void EnsureInitialized();
+    bool CheckFsrDevice(HRESULT result, ID3D12Device* device);
+    std::atomic<bool> unsupportedDevice_{ false };
     void LoadNativeConfig(const std::wstring& nativeDir);
     bool EnsureSubmitCommandObjects();
-    void WaitSubmitGpuIdle();
+    bool WaitSubmitGpuIdle();
 
     std::mutex initMutex_;
     bool initialized_ = false;
@@ -450,7 +470,7 @@ private:
     int32_t SubmitFrameViaDx11Sidecar(const SomniumFrameSubmission* submission);
     int32_t SubmitHudLessViaDx11Sidecar(uint64_t frameId, void* hudLessD3D11Texture, uint32_t width, uint32_t height);
     int32_t SubmitHudLessViaDx11SidecarLocked(uint64_t frameId, ID3D11Texture2D* unityHudLess, uint32_t width, uint32_t height);
-    void ShutdownDx11Sidecar();
+    bool ShutdownDx11Sidecar();
 
     std::atomic<uint32_t> swapChainW_{ 0 };
     std::atomic<uint32_t> swapChainH_{ 0 };
@@ -502,5 +522,23 @@ uint32_t ResolveFfxFormatForDepth(DXGI_FORMAT fmt);
 DXGI_FORMAT ResolveConcreteDxgiFormatForCopy(DXGI_FORMAT fmt);
 FfxApiResource MakeColorFfxResource(ID3D12Resource* r, uint32_t state, uint32_t extraUsage = 0);
 FfxApiResource MakeDepthFfxResource(ID3D12Resource* r, uint32_t state);
+
+inline bool CheckGpu(bool ok, const char* operation)
+{
+    if (!ok)
+    {
+        LogError("GPU synchronization failed or timed out in %s. Skipping unsafe work.", operation);
+        SomniumRuntime::Instance().ReportRenderFailure(-6);
+    }
+    return ok;
+}
+
+inline bool WaitForQueue(ID3D12CommandQueue* queue, ID3D12Fence* fence, HANDLE event, uint64_t& value, const char* operation)
+{
+    if (!queue || !fence)
+        return value == 0; // no work submitted
+    ++value;
+    return CheckGpu(SUCCEEDED(queue->Signal(fence, value)) && FenceReached(fence, event, value), operation);
+}
 
 } // namespace somnium
