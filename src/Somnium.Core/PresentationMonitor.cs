@@ -11,10 +11,12 @@ public sealed class PresentationMonitor
     public bool Generating { get; private set; }
     public bool Stalled { get; private set; }
 
-    public void Observe(float now, bool focused, in SomniumRuntimeStatus status)
+    // A topmost window can take input focus while the game continues presenting.
+    // Only invalidate the baseline on a failed read or a counter reset.
+    public void Observe(float now, bool valid, in SomniumRuntimeStatus status)
     {
         bool active = ((SomniumStatusFlags)status.StatusFlags & SomniumStatusFlags.FsrFrameGenActive) != 0;
-        if (!focused || !_sampled || status.RealPresentCount < _real ||
+        if (!valid || !_sampled || status.RealPresentCount < _real ||
             status.InterpolatedPresentCount < _generated)
         {
             Presenting = Generating = Stalled = false;
@@ -42,7 +44,7 @@ public sealed class PresentationMonitor
             Stalled = active && now - _lastGeneration >= .75f;
             if (Stalled || !Presenting) Generating = false;
         }
-        _sampled = focused;
+        _sampled = valid;
         _wasEnabled = active;
         _real = status.RealPresentCount;
         _generated = status.InterpolatedPresentCount;

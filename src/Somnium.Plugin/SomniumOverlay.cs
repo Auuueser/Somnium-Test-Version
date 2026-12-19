@@ -50,7 +50,7 @@ internal sealed class SomniumOverlay
             _lastSampleFrame = Time.frameCount;
             _lastSampleTime = now;
             bool valid = _native.TryGetRuntimeStatus(out _cachedStatus);
-            _output.Observe(now, valid && Application.isFocused, _cachedStatus);
+            _output.Observe(now, valid, _cachedStatus);
             if (valid || _native.Setup != ProxySetup.None)
                 _popup.Observe(_cachedStatus, _native.Setup);
             if (_config.OverlayEnabled.Value)
@@ -155,7 +155,7 @@ internal sealed class SomniumOverlay
         {
             fgLine = "FG: OFF";
         }
-        else if (_output.Stalled || !Application.isFocused)
+        else if (_output.Stalled)
         {
             fgLine = "FG: Paused";
         }

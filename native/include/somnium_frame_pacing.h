@@ -13,7 +13,12 @@ class FramePacingWindow
 public:
     FramePacing Observe(bool generating, bool asyncCompute, float deltaMs)
     {
-        if (!generating || !(deltaMs > 0 && deltaMs < 50))
+        // In serial mode a delayed present can leave the SDK averaging a slower
+        // cadence. Its normal wakeup margin lets the next 32 real frames catch
+        // up. Don't feed the outlier into the high-rate timing reference.
+        const bool hitch = mode_ == FramePacing::Serial && !asyncCompute &&
+            deltaMs >= 12.0f && deltaMs >= 2.0f * recentMeanMs_;
+        if (!generating || !(deltaMs > 0 && deltaMs < 50) || hitch)
         {
             *this = {};
             return mode_;
@@ -22,6 +27,7 @@ public:
         if (++frames_ == 32)
         {
             const float thresholdMs = mode_ == FramePacing::Default ? 7.0f : 9.0f;
+            recentMeanMs_ = elapsedMs_ / frames_;
             mode_ = elapsedMs_ < frames_ * thresholdMs
                 ? (asyncCompute ? FramePacing::Async : FramePacing::Serial)
                 : FramePacing::Default;
@@ -74,6 +80,7 @@ private:
 
     FramePacing mode_ = FramePacing::Default;
     float elapsedMs_ = 0;
+    float recentMeanMs_ = 0;
     uint32_t frames_ = 0;
 };
 

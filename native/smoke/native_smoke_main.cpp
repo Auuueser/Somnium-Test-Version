@@ -396,6 +396,17 @@ static bool TestFramePacing()
             result = window.Observe(true, async, ms);
         return result;
     };
+    // A single long serial frame releases tight pacing immediately; small
+    // fluctuations and asynchronous generation retain their original behavior.
+    if (sample(6, false, 163) != FramePacing::SteadySerial ||
+        sample(10, false, 1) != FramePacing::SteadySerial ||
+        sample(20, false, 1) != FramePacing::Default ||
+        sample(6, false, 31) != FramePacing::Default ||
+        sample(6, false, 1) != FramePacing::Serial ||
+        sample(6, true) != FramePacing::Async ||
+        sample(20, true, 1) != FramePacing::Async)
+        return false;
+    window = {};
     // Each step is too small to cross a threshold that drifts with the frame time.
     // A sustained 6% slowdown must still release the tighter pacing mode.
     if (sample(5, false, 163) != FramePacing::SteadySerial) return false;

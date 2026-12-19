@@ -26,7 +26,7 @@ public class PresentationMonitorTests
     }
 
     [Fact]
-    public void LiveGameWithStalledGenerationRecoversAfterFocusChange()
+    public void LiveGameWithStalledGenerationRecoversAfterInvalidSample()
     {
         var monitor = new PresentationMonitor();
         monitor.Observe(0, true, Sample(0, 0));
@@ -46,5 +46,21 @@ public class PresentationMonitorTests
         monitor.Observe(3.5f, true, Sample(1, 0));
         Assert.False(monitor.Presenting);
         Assert.False(monitor.Generating);
+    }
+
+    [Fact]
+    public void ContinuingPresentationSurvivesAPollingGapButFrozenCountersExpire()
+    {
+        var monitor = new PresentationMonitor();
+        monitor.Observe(0, true, Sample(0, 0));
+        monitor.Observe(.25f, true, Sample(40, 40));
+        monitor.Observe(3.5f, true, Sample(607, 607));
+        Assert.True(monitor.Generating);
+        Assert.True(monitor.Presenting);
+        monitor.Observe(4.3f, true, Sample(607, 607));
+        Assert.True(monitor.Stalled);
+        Assert.False(monitor.Generating);
+        monitor.Observe(4.6f, true, Sample(625, 625));
+        Assert.True(monitor.Generating);
     }
 }
