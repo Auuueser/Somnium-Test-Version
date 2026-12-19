@@ -5,6 +5,7 @@ namespace Somnium.Core;
 public sealed class SomniumSettings
 {
     public bool Enabled { get; set; } = true;
+    public bool GameFrameRateLimit { get; set; } = false;
 
     // Super Resolution (FSR 3.1.6 / experimental FSR 4.1.2 ML)
     public bool SuperResolutionEnabled { get; set; } = true;

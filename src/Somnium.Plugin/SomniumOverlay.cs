@@ -180,7 +180,9 @@ internal sealed class SomniumOverlay
         }
         else if (flags.HasFlag(SomniumStatusFlags.AntiLag2Active))
         {
-            string cap = _config.AntiLag2MaxFps.Value > 0 ? $"Cap {_config.AntiLag2MaxFps.Value}" : "Uncapped";
+            string cap = _config.AntiLag2MaxFps.Value > 0 ? $"Cap {_config.AntiLag2MaxFps.Value}" :
+                QualitySettings.vSyncCount > 0 ? "VSync" :
+                Application.targetFrameRate > 0 ? $"Game cap {Application.targetFrameRate}" : "Uncapped";
             al2Line = $"Anti-Lag 2: ACTIVE ({cap})";
         }
         else

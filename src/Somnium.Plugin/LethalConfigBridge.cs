@@ -34,6 +34,7 @@ internal static class LethalConfigBridge
 
             // General
             LethalConfigManager.AddConfigItem(new BoolCheckBoxConfigItem(cfg.Enabled, false));
+            LethalConfigManager.AddConfigItem(new BoolCheckBoxConfigItem(cfg.GameFrameRateLimit, false));
             LethalConfigManager.AddConfigItem(new EnumDropDownConfigItem<ResolutionControlMode>(cfg.ResolutionControl, false));
             LethalConfigManager.AddConfigItem(new EnumDropDownConfigItem<OutputResolutionMode>(cfg.OutputMode, false));
             LethalConfigManager.AddConfigItem(new IntSliderConfigItem(cfg.CustomOutputWidth, new IntSliderOptions { Min = 640, Max = 7680, RequiresRestart = false }));

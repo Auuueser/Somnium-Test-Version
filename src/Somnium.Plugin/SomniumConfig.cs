@@ -13,6 +13,7 @@ internal sealed class SomniumConfig
 
     // General
     public ConfigEntry<bool> Enabled { get; }
+    public ConfigEntry<bool> GameFrameRateLimit { get; }
     public ConfigEntry<ResolutionControlMode> ResolutionControl { get; }
     public ConfigEntry<OutputResolutionMode> OutputMode { get; }
     public ConfigEntry<int> CustomOutputWidth { get; }
@@ -57,6 +58,10 @@ internal sealed class SomniumConfig
         Enabled = config.Bind("General", "Enabled", true,
             P("总开关：启用或停用 Somnium（超分辨率 / FSR 3 帧生成 / Anti-Lag 2）。",
               "Master switch for Somnium (Super Resolution / FSR 3 Frame Generation / Anti-Lag 2)."));
+
+        GameFrameRateLimit = config.Bind("General", "GameFrameRateLimit", false,
+            P("游戏帧率限制。关闭时在游玩中解除游戏限帧和垂直同步，开启时使用游戏设置。Anti-Lag 2 限帧独立生效。",
+              "Use the game's FPS limit or VSync during gameplay. Off by default. The Anti-Lag 2 cap is independent."));
 
         ResolutionControl = config.Bind("General", "ResolutionControl", ResolutionControlMode.SomniumOwned,
             P("SomniumOwned 由 Somnium 优先控制游戏分辨率，停用后交还。ExternalModCompatible 优先使用 FixCameraResolution 或 HDLethalCompany。ObserveOnly 不改分辨率。",
@@ -165,6 +170,7 @@ internal sealed class SomniumConfig
     public SomniumSettings ToSnapshot() => new()
     {
         Enabled = Enabled.Value,
+        GameFrameRateLimit = GameFrameRateLimit.Value,
         ResolutionControl = ResolutionControl.Value,
         OutputMode = OutputMode.Value,
         CustomOutputWidth = CustomOutputWidth.Value,

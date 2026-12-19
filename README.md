@@ -51,6 +51,8 @@
 
 `Esc` → 右上角显示器图标，快速切换画质、帧生成和 Anti-Lag 2。按 `F10` 查看帧率和实际版本。更多设置可用 [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/)。
 
+「游戏帧率限制」默认关闭。开启后恢复游戏设定的帧率上限或垂直同步。Anti-Lag 2 限帧独立生效。
+
 关闭帧生成后立即停止补帧，重启游戏恢复原生输出。从原生输出开启帧生成需重启游戏。
 
 </details>
@@ -87,6 +89,8 @@ AMD hardware guidelines. Tested on **RX 7900 XTX**. Requires DX12 support. FSR 3
 2. Close the game. For frame generation, copy `BepInEx/plugins/Aueser-Somnium/proxy/d3d11.dll` next to `Lethal Company.exe`. **Do not overwrite an existing file.** On uninstall, remove only the copy you added.
 
 Press `Esc` and select the monitor icon in the top right to change quality, Frame Generation and Anti-Lag 2. Press `F10` for FPS and the active FSR version. [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/) offers more settings.
+
+**Game FPS cap** is off by default. Turn it on to use the game's FPS limit or VSync. The Anti-Lag 2 cap applies independently.
 
 Turning off Frame Generation stops interpolation immediately. Restart the game to restore native output or to enable Frame Generation from native output.
 

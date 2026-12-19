@@ -85,7 +85,7 @@ internal sealed class SomniumQuickMenu : IDisposable
                     T("帧生成已停止，重启游戏可恢复原生输出。", "FG stopped. Restart to restore native output."),
                 _ => string.Empty
             };
-            _panel.sizeDelta = new Vector2(374, pending == FrameGenerationRestart.None ? 330 : 364);
+            _panel.sizeDelta = new Vector2(374, pending == FrameGenerationRestart.None ? 376 : 410);
         }
         var size = _root.rect.size;
         // Reserve the left side for the game's Resume / Settings buttons.
@@ -136,7 +136,7 @@ internal sealed class SomniumQuickMenu : IDisposable
         _entry = (RectTransform)entry.transform;
         DrawMonitor(_entry);
 
-        _panel = Rect(_root, "Quick settings", 76, 16, 374, 330, true);
+        _panel = Rect(_root, "Quick settings", 76, 16, 374, 376, true);
         Paint(_panel, new Color(.084f, .055f, .042f, .98f), true);
         Paint(Rect(_panel, "Accent", 0, 0, 374, 3), Accent);
         Label(_panel, "SOMNIUM", 16, 8, 228, 38, 21, false).fontStyle = FontStyle.Bold;
@@ -155,8 +155,9 @@ internal sealed class SomniumQuickMenu : IDisposable
         quality.color = Accent;
         _refresh += () => quality.text = ModeLabel();
         Toggle(234, "Anti-Lag 2", "AMD Anti-Lag 2", _config.AntiLag2Enabled);
-        Toggle(280, "FPS", T("帧率显示", "FPS overlay"), _config.OverlayEnabled);
-        _notice = Label(_panel, "", 10, 324, 354, 34, 14);
+        Toggle(280, "Game FPS limit", T("游戏帧率限制", "Game FPS cap"), _config.GameFrameRateLimit);
+        Toggle(326, "FPS", T("帧率显示", "FPS overlay"), _config.OverlayEnabled);
+        _notice = Label(_panel, "", 10, 370, 354, 34, 14);
         _notice.color = Accent;
         _notice.resizeTextForBestFit = true;
         _notice.resizeTextMinSize = 11;

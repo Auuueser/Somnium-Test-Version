@@ -51,6 +51,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private readonly SomniumHudPresenter _hudPresenter = new();
     private readonly FrameStateTracker _frameTracker = new();
     private readonly RenderGuard _guard = new();
+    private readonly GameFrameRateOverride _frameRate = new();
     public string? RenderFailure => _guard.Failure;
 
     private SomniumSettings _settings = new();
@@ -222,6 +223,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             _resController.Restore();
         _settings = settings;
         _frameTracker.ForceReset();
+        if (!settings.Enabled || settings.GameFrameRateLimit)
+            ApplyFrameRate(false);
 
         if (!settings.Enabled)
         {
@@ -335,6 +338,15 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         PushFrameGenUserState();
     }
 
+    private void ApplyFrameRate(bool unlock)
+    {
+        int target = Application.targetFrameRate;
+        int vSync = QualitySettings.vSyncCount;
+        var desired = _frameRate.Resolve(unlock, target, vSync);
+        if (vSync != desired.VSync) QualitySettings.vSyncCount = desired.VSync;
+        if (target != desired.Target) Application.targetFrameRate = desired.Target;
+    }
+
     /// <summary>
     /// Runs in LateUpdate (after Terminal.Update() and before Canvas.SendWillRenderCanvases())
     /// so HUDManager.Instance.playerScreenTexture is restored to Somnium_HudDisplay BEFORE Unity bakes CanvasRenderer!
@@ -343,6 +355,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     {
         if (_disposed || !_settings.Enabled)
             return;
+
+        ApplyFrameRate(!_settings.GameFrameRateLimit && IsGameplayCameraActive);
 
         if (_settings.SuperResolutionEnabled && _settings.QualityMode != UpscaleQualityMode.Off)
         {
@@ -1737,6 +1751,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        ApplyFrameRate(false);
 
         RenderPipelineManager.beginContextRendering -= OnBeginContextRendering;
         RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
