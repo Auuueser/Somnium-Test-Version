@@ -32,13 +32,15 @@ bool FsrFrameGenEngine::Initialize(
     ID3D12Device* device,
     ID3D12CommandQueue* queue,
     const FfxFunctions* ffx,
-    AntiLag2Controller* antiLag2)
+    AntiLag2Controller* antiLag2,
+    bool radeonSidecar)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     device_ = device;
     queue_ = queue;
     ffx_ = ffx;
     antiLag2_ = antiLag2;
+    radeonPacing_ = radeonSidecar;
     return EnsureCommandObjects();
 }
 
@@ -125,6 +127,8 @@ bool FsrFrameGenEngine::CreateSwapChainForHwnd(
     unsupported_.store(false);
     outSwapChain.Attach(rawSwapChain);
     fgSwapChainRaw_ = rawSwapChain;
+    pacingWindow_ = {};
+    activePacing_ = FramePacing::Default;
     LogInfo("FSR 3 Frame Generation SwapChain created (%ux%u, fmt=%u, buffers=%u).",
         localDesc.Width, localDesc.Height, static_cast<unsigned>(localDesc.Format), localDesc.BufferCount);
     return true;
@@ -299,6 +303,7 @@ bool FsrFrameGenEngine::OnBeforeResize()
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!DestroyFrameGenContext()) return false;
+    UpdateFramePacing(false);
     for (uint32_t i = 0; i < kFgRingSize; ++i)
         hudLessCopies_[i].Reset();
     hudLessCopyW_ = hudLessCopyH_ = 0;
@@ -368,6 +373,7 @@ bool FsrFrameGenEngine::BeginPrepareFrame(const SomniumFrameSubmission& sub, uin
     frameRequestedFg_ = (sub.flags & SOMNIUM_FRAME_ENABLE_FRAME_GENERATION) != 0;
     frameRequestedHudLess_ = (sub.flags & SOMNIUM_FRAME_FG_HUDLESS) != 0;
     frameRequestedAsync_ = (sub.flags & SOMNIUM_FRAME_FG_ASYNC_COMPUTE) != 0;
+    frameDeltaMs_ = sub.frameTimeDeltaMs;
     if (sub.flags & SOMNIUM_FRAME_RESET_HISTORY)
         pendingReset_.store(true, std::memory_order_release);
 
@@ -981,6 +987,35 @@ ffxReturnCode_t FsrFrameGenEngine::FrameGenDispatchCallback(ffxDispatchDescFrame
     return rc;
 }
 
+// At high frame rates, the default early wakeup can cause unevenly spaced
+// presents on Radeon. Retain a variance correction or a small positive margin
+// so pacing can still accelerate as the scene gets lighter.
+// Use the SDK defaults during warmup, at lower rates and when FG is bypassed.
+void FsrFrameGenEngine::UpdateFramePacing(bool generating)
+{
+    if (!radeonPacing_ || !fgSwapChainContext_ || !ffx_ || !ffx_->configure) return;
+    auto mode = pacingWindow_.Observe(generating, frameRequestedAsync_, frameDeltaMs_);
+    if (mode == activePacing_) return;
+
+    static FfxApiSwapchainFramePacingTuning defaults{0.1f, 0.1f, false, 2, false};
+    static FfxApiSwapchainFramePacingTuning serial{0.0f, 0.02f, false, 2, false};
+    static FfxApiSwapchainFramePacingTuning async{0.007f, 0.0f, false, 2, false};
+    ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 tuning{};
+    tuning.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12;
+    tuning.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
+    tuning.ptr = mode == FramePacing::Default ? &defaults : (mode == FramePacing::Async ? &async : &serial);
+    const auto rc = ffx_->configure(&fgSwapChainContext_, &tuning.header);
+    if (rc != FFX_API_RETURN_OK)
+    {
+        LogWarn("Optional Radeon frame pacing unavailable (rc=%u).", rc);
+        radeonPacing_ = false;
+        return;
+    }
+    activePacing_ = mode;
+    LogInfo("Radeon frame pacing: %s.", mode == FramePacing::Default ? "default" :
+        (mode == FramePacing::Async ? "high FPS async" : "high FPS serial"));
+}
+
 void FsrFrameGenEngine::ConfigureForPresent(
     IDXGISwapChain4* swapChain,
     uint32_t displayW,
@@ -1017,6 +1052,7 @@ void FsrFrameGenEngine::ConfigureForPresent(
         fgContext_ != nullptr &&
         preparedForThisFrame;
 
+    UpdateFramePacing(enableNow);
     const bool prevEnabled = wasEnabledLastPresent_;
     if (!enableNow && prevEnabled)
     {

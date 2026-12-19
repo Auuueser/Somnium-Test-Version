@@ -1,5 +1,6 @@
 #include "somnium_abi.h"
 #include "somnium_fence.h"
+#include "somnium_frame_pacing.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -385,8 +386,32 @@ static int RunNativeDx11SidecarSmoke()
     return ok ? 0 : 9;
 }
 
+static bool TestFramePacing()
+{
+    using somnium::FramePacing;
+    somnium::FramePacingWindow window;
+    auto sample = [&](float ms, bool async, int count = 32) {
+        auto result = FramePacing::Default;
+        for (int i = 0; i < count; ++i)
+            result = window.Observe(true, async, ms);
+        return result;
+    };
+    return sample(8, false) == FramePacing::Default &&
+        sample(5, false, 31) == FramePacing::Default &&
+        sample(5, false, 1) == FramePacing::Serial &&
+        sample(8, false) == FramePacing::Serial &&
+        sample(6, true) == FramePacing::Async &&
+        sample(16, true) == FramePacing::Default &&
+        sample(6, true) == FramePacing::Async &&
+        window.Observe(false, true, 5) == FramePacing::Default &&
+        sample(5, false) == FramePacing::Serial &&
+        window.Observe(true, false, 100) == FramePacing::Default;
+}
+
 static int TestRenderProtection()
 {
+    if (!TestFramePacing()) { std::puts("[FAIL] Frame pacing transitions."); return 1; }
+    std::puts("[PASS] Frame pacing transitions.");
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12Fence> fence;
     if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) ||

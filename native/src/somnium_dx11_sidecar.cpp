@@ -954,6 +954,7 @@ bool SomniumRuntime::EnsureDx11SidecarReady(ID3D11Device* dev11, ID3D11DeviceCon
         return false;
     }
 
+    bool radeon = false;
     ComPtr<IDXGIDevice> dxgiDev;
     ComPtr<IDXGIAdapter> adapter;
     if (SUCCEEDED(s->dev11.As(&dxgiDev)) && dxgiDev)
@@ -967,6 +968,7 @@ bool SomniumRuntime::EnsureDx11SidecarReady(ID3D11Device* dev11, ID3D11DeviceCon
         {
             char nameUtf8[256]{};
             WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, nameUtf8, static_cast<int>(sizeof(nameUtf8)), nullptr, nullptr);
+            radeon = desc.VendorId == 0x1002;
             LogInfo("Dx11Sidecar (Native DX11 + Sidecar DX12, ZERO D3D11On12) initializing on adapter: %s (VendorId=0x%04X, DeviceId=0x%04X)",
                 nameUtf8, desc.VendorId, desc.DeviceId);
         }
@@ -1094,7 +1096,7 @@ bool SomniumRuntime::EnsureDx11SidecarReady(ID3D11Device* dev11, ID3D11DeviceCon
         return false;
     }
 
-    frameGen_.Initialize(s->dev12.Get(), s->queue12.Get(), &ffx_, &antiLag2_);
+    frameGen_.Initialize(s->dev12.Get(), s->queue12.Get(), &ffx_, &antiLag2_, radeon);
 
     if (enableAntiLag2_)
     {

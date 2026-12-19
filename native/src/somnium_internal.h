@@ -7,6 +7,7 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #include "somnium_fence.h"
+#include "somnium_frame_pacing.h"
 #include <wrl/client.h>
 
 #include <ffx_api.h>
@@ -169,7 +170,8 @@ public:
         ID3D12Device* device,
         ID3D12CommandQueue* queue,
         const FfxFunctions* ffx,
-        AntiLag2Controller* antiLag2);
+        AntiLag2Controller* antiLag2,
+        bool radeonSidecar = false);
 
     bool CreateSwapChainForHwnd(
         IDXGIFactory* factory,
@@ -267,6 +269,12 @@ private:
     bool EnsureCommandObjects();
     bool WaitForGpuIdle();
     bool DestroyFrameGenContext();
+    void UpdateFramePacing(bool generating);
+
+    bool radeonPacing_ = false;
+    FramePacingWindow pacingWindow_;
+    FramePacing activePacing_ = FramePacing::Default;
+    float frameDeltaMs_ = 0;
 
     ID3D12Device* device_ = nullptr;
     ID3D12CommandQueue* queue_ = nullptr;
