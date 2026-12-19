@@ -998,7 +998,9 @@ void FsrFrameGenEngine::UpdateFramePacing(bool generating)
     if (mode == activePacing_) return;
 
     static FfxApiSwapchainFramePacingTuning defaults{0.1f, 0.1f, false, 2, false};
-    static FfxApiSwapchainFramePacingTuning serial{0.0f, 0.02f, false, 2, false};
+    // Keep a small margin during recovery. A larger one recovers the
+    // average faster but makes the interval between presents less even.
+    static FfxApiSwapchainFramePacingTuning serial{0.003f, 0.012f, false, 2, false};
     static FfxApiSwapchainFramePacingTuning steadySerial{0.0f, 0.002f, false, 2, false};
     static FfxApiSwapchainFramePacingTuning async{0.007f, 0.0f, false, 2, false};
     ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 tuning{};

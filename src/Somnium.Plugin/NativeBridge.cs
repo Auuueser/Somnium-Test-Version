@@ -35,12 +35,12 @@ internal sealed class NativeBridge : IDisposable
     public bool IsD3D11On12Active => _isD3D11On12Active;
     public IntPtr RenderEventFunc => _renderEventFunc;
 
-    public NativeBridge(ManualLogSource logger, string pluginDirectory)
+    public unsafe NativeBridge(ManualLogSource logger, string pluginDirectory)
     {
         _logger = logger;
         for (int i = 0; i < SubmissionRingSize; i++)
         {
-            _submissionBuffers[i] = Marshal.AllocHGlobal(Marshal.SizeOf<SomniumFrameSubmission>());
+            _submissionBuffers[i] = Marshal.AllocHGlobal(sizeof(SomniumFrameSubmission));
         }
 
         TryInitializeNative(pluginDirectory);
@@ -174,12 +174,15 @@ internal sealed class NativeBridge : IDisposable
         FrameStateTracker.ComputeHaltonJitter(index, phaseCount, out jitterX, out jitterY);
     }
 
-    public IntPtr StageSubmission(in SomniumFrameSubmission submission)
+    public unsafe IntPtr StageSubmission(in SomniumFrameSubmission submission)
     {
+        if (_disposed) throw new ObjectDisposedException(nameof(NativeBridge));
         int slot = _ringIndex;
         _ringIndex = (_ringIndex + 1) % SubmissionRingSize;
         IntPtr ptr = _submissionBuffers[slot];
-        Marshal.StructureToPtr(submission, ptr, fDeleteOld: false);
+        // Sequential, unmanaged ABI. Copy directly into the existing ring so
+        // Mono doesn't box a frame payload for each upscale and HUD callback.
+        *(SomniumFrameSubmission*)ptr = submission;
         return ptr;
     }
 

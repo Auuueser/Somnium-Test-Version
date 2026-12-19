@@ -99,6 +99,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private RenderTexture? _depthStage;
     private RenderTexture? _mvStage;
     private RenderTexture? _upscaleOutputRt;
+    private IntPtr _upscaleOutputPtr;
     private RenderTexture? _uberOutputStage;
     private RenderTexture? _hudDisplayRt;
     private RenderTexture? _hudLessSrgbRt;
@@ -451,23 +452,24 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         return null;
     }
 
+    private static bool HasGameplayTarget(Camera? cam)
+    {
+        return cam != null && cam.isActiveAndEnabled && !cam.orthographic &&
+            cam.targetTexture != null && cam.cameraType == CameraType.Game &&
+            cam.pixelWidth >= 160 && cam.pixelHeight >= 90;
+    }
+
     private static bool IsEligibleGameplayCamera(Camera? cam)
     {
-        if (cam == null || !cam.isActiveAndEnabled || cam.orthographic || cam.targetTexture == null)
+        if (!HasGameplayTarget(cam))
             return false;
 
-        if (cam.cameraType != CameraType.Game)
-            return false;
-
-        string camName = cam.name;
-        if (camName.IndexOf("UI", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            camName.IndexOf("Map", StringComparison.OrdinalIgnoreCase) >= 0 ||
-            camName.IndexOf("Monitor", StringComparison.OrdinalIgnoreCase) >= 0)
-        {
-            return false;
-        }
-
-        return cam.pixelWidth >= 160 && cam.pixelHeight >= 90;
+        // Unity returns a new managed string for name. Check it when selecting
+        // the camera each frame, then recheck only the live target in HDRP.
+        string camName = cam!.name;
+        return camName.IndexOf("UI", StringComparison.OrdinalIgnoreCase) < 0 &&
+            camName.IndexOf("Map", StringComparison.OrdinalIgnoreCase) < 0 &&
+            camName.IndexOf("Monitor", StringComparison.OrdinalIgnoreCase) < 0;
     }
 
     private void OnBeginContextRendering(ScriptableRenderContext context, List<Camera> cameras)
@@ -503,7 +505,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             return;
         }
 
-        if (!IsEligibleGameplayCamera(camera))
+        if (!HasGameplayTarget(camera))
             return;
 
         bool runUpscaler = _settings.SuperResolutionEnabled && _settings.QualityMode != UpscaleQualityMode.Off;
@@ -881,7 +883,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             return;
 
         Camera cam = ctx.hdCamera.camera;
-        if (cam != _boundCamera || !IsEligibleGameplayCamera(cam))
+        if (cam != _boundCamera || !HasGameplayTarget(cam))
             return;
 
         RenderTexture? colorRt = ctx.cameraColorBuffer?.rt;
@@ -906,7 +908,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             return;
 
         Camera cam = ctx.hdCamera.camera;
-        if (cam != _boundCamera || !IsEligibleGameplayCamera(cam))
+        if (cam != _boundCamera || !HasGameplayTarget(cam))
             return;
 
         bool runUpscale = _settings.SuperResolutionEnabled && _settings.QualityMode != UpscaleQualityMode.Off;
@@ -1033,7 +1035,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             DepthInputTexture = depthInputRt.GetNativeTexturePtr(),
             MotionVectorTexture = mvInputRt.GetNativeTexturePtr(),
             OpaqueOnlyTexture = (runUpscale && useOpaque) ? _opaqueStage!.GetNativeTexturePtr() : IntPtr.Zero,
-            UpscaleOutputTexture = runUpscale ? _upscaleOutputRt!.GetNativeTexturePtr() : IntPtr.Zero,
+            UpscaleOutputTexture = runUpscale ? _upscaleOutputPtr : IntPtr.Zero,
             HudLessColorTexture = IntPtr.Zero, // Submitted after UberPost tonemapping in AfterPostProcess
             RenderWidth = (uint)renderW,
             RenderHeight = (uint)renderH,
@@ -1393,6 +1395,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             return true;
         }
 
+        _upscaleOutputPtr = IntPtr.Zero;
         DestroyRt(ref _upscaleOutputRt);
         var desc = new RenderTextureDescriptor(width, height, GraphicsFormat.R16G16B16A16_SFloat, 0)
         {
@@ -1413,6 +1416,15 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         };
         if (!rt.Create())
         {
+            Object.Destroy(rt);
+            return false;
+        }
+        // Only cache our private output for its creation lifetime. HDRP owns
+        // the input surfaces and may swap their backing storage each frame.
+        _upscaleOutputPtr = rt.GetNativeTexturePtr();
+        if (_upscaleOutputPtr == IntPtr.Zero)
+        {
+            rt.Release();
             Object.Destroy(rt);
             return false;
         }
@@ -1769,6 +1781,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         DestroyRt(ref _colorStage);
         DestroyRt(ref _depthStage);
         DestroyRt(ref _mvStage);
+        _upscaleOutputPtr = IntPtr.Zero;
         DestroyRt(ref _upscaleOutputRt);
         DestroyRt(ref _uberOutputStage);
         DestroyRt(ref _hudDisplayRt);

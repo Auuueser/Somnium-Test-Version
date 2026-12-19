@@ -396,6 +396,18 @@ static bool TestFramePacing()
             result = window.Observe(true, async, ms);
         return result;
     };
+    // Each step is too small to cross a threshold that drifts with the frame time.
+    // A sustained 6% slowdown must still release the tighter pacing mode.
+    if (sample(5, false, 163) != FramePacing::SteadySerial) return false;
+    for (int i = 1; i <= 120; ++i)
+        sample(5.0f + i * 0.0025f, false, 12);
+    if (sample(5.3f, false, 12) != FramePacing::Serial ||
+        sample(5.2f, false, 12) != FramePacing::Serial ||
+        sample(5.0f, false, 12) != FramePacing::SteadySerial ||
+        sample(6.0f, false, 12) != FramePacing::Serial ||
+        sample(6.0f, false, 4800) != FramePacing::SteadySerial)
+        return false;
+    window = {};
     return sample(8, false) == FramePacing::Default &&
         sample(5, false, 31) == FramePacing::Default &&
         sample(5, false, 1) == FramePacing::Serial &&

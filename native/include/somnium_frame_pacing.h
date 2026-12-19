@@ -55,10 +55,13 @@ private:
                 if (warmup < 11) ++warmup;
                 if (warmup > 5)
                 {
-                    // Let the reference follow sustained changes in scene cost.
-                    best *= 1.0006f;
+                    // A moving reference can follow a gradual slowdown forever.
+                    // Hold it steady while pacing tightly. Only relax it during
+                    // recovery, so heavier scenes can establish a new baseline.
+                    if (!steady) best *= 1.0006f;
                     if (best == 0 || mean < best) best = mean;
-                    steady = warmup == 11 && mean < best * 1.05f;
+                    const float threshold = steady ? 1.05f : 1.02f;
+                    steady = warmup == 11 && mean < best * threshold;
                 }
             }
             return steady ? FramePacing::SteadySerial : FramePacing::Serial;

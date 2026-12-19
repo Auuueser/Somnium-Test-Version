@@ -81,15 +81,17 @@ internal sealed class SomniumResolutionController : IDisposable
 
         // 1. Primary gameplay RenderTexture owned by IngamePlayerSettings (O(1) per-frame guard against FixCameraResolutions / SetPixelResolution)
         IngamePlayerSettings? gameSettings = IngamePlayerSettings.Instance;
-        if (gameSettings != null && gameSettings.playerGameplayScreenTex != null)
+        RenderTexture? primary = gameSettings != null ? gameSettings.playerGameplayScreenTex : null;
+        if (primary != null)
         {
-            resizedAny |= ResizeRenderTexture(gameSettings.playerGameplayScreenTex, plan.RenderWidth, plan.RenderHeight);
+            resizedAny |= ResizeRenderTexture(primary, plan.RenderWidth, plan.RenderHeight);
         }
 
         // 2. Active gameplay camera targetTexture if different (O(1) per-frame check)
-        if (gameplayCamera != null && gameplayCamera.targetTexture != null)
+        RenderTexture? target = gameplayCamera != null ? gameplayCamera.targetTexture : null;
+        if (target != null && !ReferenceEquals(target, primary))
         {
-            resizedAny |= ResizeRenderTexture(gameplayCamera.targetTexture, plan.RenderWidth, plan.RenderHeight);
+            resizedAny |= ResizeRenderTexture(target, plan.RenderWidth, plan.RenderHeight);
         }
 
         // 3. Terminal screen textures (cache Terminal[] and only rescan on scene/plan change or dead ref — avoids periodic FindObjectsOfType hitches)

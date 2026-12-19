@@ -1,3 +1,4 @@
+using System;
 using System.Runtime.InteropServices;
 using Somnium.Core;
 using Xunit;
@@ -140,6 +141,30 @@ public class FrameStateTrackerTests
 
 public class NativeAbiTests
 {
+    [Fact]
+    public void FramePayloadRawBytesMatchNativeMarshalling()
+    {
+        // StageSubmission writes the unmanaged value straight into the ring.
+        // Distinct values across the payload catch width, padding and offset changes.
+        var frames = new SomniumFrameSubmission[1];
+        var raw = MemoryMarshal.AsBytes(frames.AsSpan());
+        Assert.Equal(Marshal.SizeOf<SomniumFrameSubmission>(), raw.Length);
+        for (int i = 0; i < raw.Length; ++i)
+            raw[i] = (byte)(i + 1);
+        var marshalled = new byte[raw.Length];
+        var ptr = Marshal.AllocHGlobal(raw.Length);
+        try
+        {
+            Marshal.StructureToPtr(frames[0], ptr, false);
+            Marshal.Copy(ptr, marshalled, 0, raw.Length);
+            Assert.Equal(raw.ToArray(), marshalled);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(ptr);
+        }
+    }
+
     [Fact]
     public void AbiStructSizes_AreDeterministicAndNonZero()
     {

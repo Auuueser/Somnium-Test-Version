@@ -64,10 +64,7 @@ internal sealed class SomniumHudPresenter
             }
         }
 
-        output.filterMode = FilterMode.Bilinear;
-        output.wrapMode = TextureWrapMode.Clamp;
-        output.anisoLevel = 0;
-
+        // The private display texture's sampling state is set when it is created.
         if (screen.texture != output)
         {
             if (screen.texture != null && screen.texture != _installedOutput)
