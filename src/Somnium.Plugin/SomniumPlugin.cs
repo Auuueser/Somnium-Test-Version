@@ -44,7 +44,7 @@ public sealed class SomniumPlugin : BaseUnityPlugin
         DontDestroyOnLoad(driverHost);
         driverHost.hideFlags = HideFlags.HideAndDontSave;
         s_driver = driverHost.AddComponent<SomniumFrameDriver>();
-        s_driver.Bind(s_pipeline, s_overlay);
+        s_driver.Bind(s_pipeline, s_overlay, s_config);
 
         Application.quitting += ShutdownRuntime;
 
@@ -79,11 +79,14 @@ internal sealed class SomniumFrameDriver : MonoBehaviour
     private SomniumHdrpPipeline? _pipeline;
     private SomniumOverlay? _overlay;
 
-    public void Bind(SomniumHdrpPipeline pipeline, SomniumOverlay overlay)
+    private SomniumQuickMenu? _menu;
+
+    public void Bind(SomniumHdrpPipeline pipeline, SomniumOverlay overlay, SomniumConfig config)
     {
         useGUILayout = false;
         _pipeline = pipeline;
         _overlay = overlay;
+        _menu = new SomniumQuickMenu(config);
     }
 
     private void Update()
@@ -95,7 +98,10 @@ internal sealed class SomniumFrameDriver : MonoBehaviour
     private void LateUpdate()
     {
         _pipeline?.OnLateFrameUpdate();
+        _menu?.Tick();
     }
+
+    private void OnDestroy() => _menu?.Dispose();
 
     private void OnGUI()
     {

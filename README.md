@@ -49,7 +49,7 @@
 1. 用 r2modman 或 Thunderstore Mod Manager 安装 Somnium，打开配置文件夹。
 2. 退出游戏，将 `BepInEx/plugins/Aueser-Somnium/proxy/d3d11.dll` 复制到 `Lethal Company.exe` 旁，供帧生成使用。**已有同名文件时请勿覆盖。** 卸载时仅移除自己复制的文件。
 
-`F10` 查看帧率和实际版本，`Esc` 关闭兼容性提示。可选装 [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/) 在游戏内调整。
+`Esc` → 右上角显示器图标，快速切换画质、帧生成和 Anti-Lag 2。按 `F10` 查看帧率和实际版本。更多设置可用 [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/)。
 
 </details>
 
@@ -84,6 +84,6 @@ AMD hardware guidelines. Tested on **RX 7900 XTX**. Requires DX12 support. FSR 3
 1. Install Somnium with r2modman or Thunderstore Mod Manager. Open the profile folder.
 2. Close the game. For frame generation, copy `BepInEx/plugins/Aueser-Somnium/proxy/d3d11.dll` next to `Lethal Company.exe`. **Do not overwrite an existing file.** On uninstall, remove only the copy you added.
 
-Press `F10` for FPS and the active FSR version. Press `Esc` to dismiss compatibility notices. [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/) adds in-game settings.
+Press `Esc` and select the monitor icon in the top right to change quality, Frame Generation and Anti-Lag 2. Press `F10` for FPS and the active FSR version. [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/) offers more settings.
 
 </details>

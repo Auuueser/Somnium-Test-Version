@@ -3,9 +3,11 @@
 **首次发布**
 
 - 支持 FSR 3/4 超分辨率、原生抗锯齿、FSR 3 帧生成和 AMD Anti-Lag 2。
+- 按 `Esc`，点击右上角显示器图标即可调整画质和帧生成。
 - FSR 4 不可用时自动尝试 FSR 3。按 `F10` 查看帧率和实际版本。
 
 **Initial release**
 
 - FSR 3/4 upscaling, Native AA, FSR 3 Frame Generation and AMD Anti-Lag 2.
+- Press `Esc` and select the monitor icon in the top right to adjust quality and Frame Generation.
 - Somnium tries FSR 3 when FSR 4 is unavailable. Press `F10` to check FPS and the active version.
