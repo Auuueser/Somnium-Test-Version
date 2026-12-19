@@ -4,11 +4,61 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
 namespace somnium {
 
 namespace {
+
+// The game creates its swap chain before BepInEx runs. Read only the two
+// relevant switches from the profile that supplied this DLL. Never persist
+// a second copy of the settings, or use a different profile's configuration.
+bool WantsFrameGenerationAtStartup(const std::wstring& nativeDir)
+{
+    namespace fs = std::filesystem;
+    fs::path root(nativeDir);
+    if (!root.is_absolute()) return true;
+    while (root.has_relative_path())
+    {
+        if (_wcsicmp(root.filename().c_str(), L"plugins") == 0 &&
+            _wcsicmp(root.parent_path().filename().c_str(), L"BepInEx") == 0)
+            break;
+        root = root.parent_path();
+    }
+    if (!root.has_relative_path()) return true;
+
+    std::ifstream input(root.parent_path() / L"config" / L"com.auuueser.somnium.cfg", std::ios::binary);
+    if (!input) return true; // Fresh install: match SomniumConfig defaults.
+    bool enabled = true, fg = true;
+    bool* setting = nullptr;
+    std::string line;
+    while (std::getline(input, line))
+    {
+        if (line.compare(0, 3, "\xEF\xBB\xBF") == 0) line.erase(0, 3);
+        const auto first = line.find_first_not_of(" \t");
+        if (first == std::string::npos || line[first] == '#' || line[first] == ';') continue;
+        line.erase(0, first);
+        line.erase(line.find_last_not_of(" \t\r") + 1);
+        if (line.empty()) continue;
+        if (line.front() == '[')
+        {
+            setting = line == "[General]" ? &enabled : line == "[FrameGeneration]" ? &fg : nullptr;
+            continue;
+        }
+        if (!setting) continue;
+        const auto eq = line.find('=');
+        if (eq == std::string::npos || eq == 0 ||
+            line.substr(0, line.find_last_not_of(" \t", eq - 1) + 1) != "Enabled") continue;
+        const auto value = line.find_first_not_of(" \t", eq + 1);
+        if (value == std::string::npos) continue;
+        const char* s = line.c_str() + value;
+        if (_stricmp(s, "false") == 0) *setting = false;
+        if (_stricmp(s, "true") == 0) *setting = true;
+    }
+    return enabled && fg;
+}
 
 using PfnCreateSwapChain = HRESULT(STDMETHODCALLTYPE*)(
     IDXGIFactory* self,
@@ -212,6 +262,13 @@ void SomniumRuntime::LoadNativeConfig(const std::wstring& nativeDir)
     if (IsEnvEnabled(L"SOMNIUM_DISABLE_ANTILAG2"))       enableAntiLag2 = false;
     if (IsEnvEnabled(L"SOMNIUM_DISABLE_HUDLESS"))        enableHudLess = false;
     if (IsEnvEnabled(L"SOMNIUM_SYNC_GPU"))               syncGpuEachFrame = true;
+
+    if (enableSwapChainProxy && !useD3D11On12 && !WantsFrameGenerationAtStartup(nativeDir))
+    {
+        directStartForSettings_ = true;
+        enableSwapChainProxy = false;
+        LogInfo("Somnium or frame generation disabled in this profile: using native DX11 presentation for this session.");
+    }
 
     useD3D11On12_          = useD3D11On12;
     d3d12DebugRequested_   = d3d12Debug;
@@ -833,6 +890,7 @@ int32_t SomniumRuntime::GetRuntimeStatus(SomniumRuntimeStatus* outStatus)
     outStatus->abiVersion = SOMNIUM_ABI_VERSION;
 
     uint32_t flags = upscaler_.CompatibilityFlags();
+    if (directStartForSettings_)         flags |= SOMNIUM_STATUS_FG_DIRECT_START;
     if (unsupportedDevice_.load())      flags |= SOMNIUM_STATUS_FSR_DEVICE_UNSUPPORTED;
     if (frameGen_.IsUnsupported())      flags |= SOMNIUM_STATUS_FG_UNSUPPORTED;
     if (proxyActive_)                   flags |= SOMNIUM_STATUS_PROXY_ACTIVE;

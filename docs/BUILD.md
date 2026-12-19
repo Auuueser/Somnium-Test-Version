@@ -15,6 +15,7 @@ $env:SOMNIUM_PROFILE_DIR = 'D:\1New R2modman\LethalCompany\profiles\test5'
 dotnet build Somnium.sln -c Release
 dotnet test tests\Somnium.Core.Tests\Somnium.Core.Tests.csproj -c Release
 .\tests\Deployment.Tests.ps1
+.\tests\FrameGeneration.Startup.Tests.ps1
 .\artifacts\native\Release\Somnium.NativeSmoke.exe --protection
 .\artifacts\native\Release\Somnium.NativeSmoke.exe --sidecar
 .\artifacts\native\Release\Somnium.NativeSmoke.exe

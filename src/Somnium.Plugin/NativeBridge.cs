@@ -31,6 +31,7 @@ internal sealed class NativeBridge : IDisposable
     private bool _hadNameplateRects;
 
     public bool IsNativeLoaded => _nativeAvailable;
+    public SomniumStatusFlags StatusFlags { get; private set; }
     public bool IsD3D11On12Active => _isD3D11On12Active;
     public IntPtr RenderEventFunc => _renderEventFunc;
 
@@ -117,7 +118,9 @@ internal sealed class NativeBridge : IDisposable
 
         try
         {
-            return Somnium_GetRuntimeStatus(out status) == 0;
+            if (Somnium_GetRuntimeStatus(out status) != 0) return false;
+            StatusFlags = (SomniumStatusFlags)status.StatusFlags;
+            return true;
         }
         catch
         {

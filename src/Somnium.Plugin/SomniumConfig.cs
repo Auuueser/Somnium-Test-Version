@@ -115,8 +115,8 @@ internal sealed class SomniumConfig
 
         // Frame Generation
         FrameGenerationEnabled = config.Bind("FrameGeneration", "Enabled", true,
-            P("启用 AMD FSR 3 帧生成（最高约 2x 帧率，跨 AMD/NVIDIA/Intel 显卡可用）。",
-              "Enable AMD FSR 3 Frame Generation (doubles presented frame rate; works across AMD/NVIDIA/Intel GPUs)."));
+            P("关闭后立即停止补帧，重启游戏恢复原生输出。从原生输出开启帧生成需重启游戏。",
+              "Turning off frame generation stops it immediately. Restart to restore native output or to enable frame generation from native output."));
 
         FrameGenUiMode = config.Bind("FrameGeneration", "UiMode", Core.FrameGenUiMode.HudLess,
             P("帧生成 UI 防重影模式：HudLess=传入无 HUD 纯世界画布，保护准星与界面清晰不拉扯（推荐）；BackbufferOnly=直接对最终画面插帧。",

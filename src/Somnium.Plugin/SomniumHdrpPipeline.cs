@@ -101,6 +101,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     private RenderTexture? _uberOutputStage;
     private RenderTexture? _hudDisplayRt;
     private RenderTexture? _hudLessSrgbRt;
+    private IntPtr _hudLessNativePtr;
 
     // Private cloned HDRP UberPost compute shader
     private ComputeShader? _sourceUberCs;
@@ -138,6 +139,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
     public bool IsGameplayCameraActive => _boundCamera != null && _boundCamera.isActiveAndEnabled;
     public bool IsPauseMenuOpen => _lastPauseMenuOpen;
+    public FrameGenerationRestart PendingRestart => FrameGenerationStartup.PendingChange(
+        _native.StatusFlags, _settings.Enabled, _settings.FrameGenerationEnabled);
     public bool IsFrameGenBypassedInMenu => _settings.FrameGenBypassInMenus && (!IsGameplayCameraActive || _lastPauseMenuOpen);
     public bool LastMotionVectorsEnabled => _lastMotionVectorsEnabled;
     public string ActiveHudTextureSummary
@@ -370,6 +373,12 @@ internal sealed class SomniumHdrpPipeline : IDisposable
 
     private bool ShouldRunFrameGenerationNow()
     {
+        // A saved request cannot create a new swap chain during gameplay.
+        // Keep upscaling independent and skip FG inputs, HUD copies and callbacks.
+        if ((_native.StatusFlags & SomniumStatusFlags.FsrFrameGenReady) == 0 ||
+            (_native.StatusFlags & SomniumStatusFlags.FrameGenUnsupported) != 0)
+            return false;
+
         return HdrpUpscaleMath.ShouldRunFrameGeneration(
             _settings.Enabled,
             _settings.FrameGenerationEnabled,
@@ -1164,7 +1173,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
                 StructSize = SubmissionStructSize,
                 AbiVersion = SomniumConstants.NativeAbiVersion,
                 FrameId = _lastDispatchedFrameId,
-                HudLessColorTexture = _hudLessSrgbRt!.GetNativeTexturePtr(),
+                HudLessColorTexture = _hudLessNativePtr,
                 OutputWidth = (uint)outW,
                 OutputHeight = (uint)outH
             };
@@ -1464,7 +1473,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         if (_hudLessSrgbRt != null && _hudLessSrgbRt.IsCreated() &&
             _hudLessSrgbRt.width == width && _hudLessSrgbRt.height == height)
         {
-            return true;
+            return _hudLessNativePtr != IntPtr.Zero;
         }
 
         DestroyRt(ref _hudLessSrgbRt);
@@ -1487,6 +1496,16 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         };
         if (!rt.Create())
         {
+            Object.Destroy(rt);
+            return false;
+        }
+        // Somnium owns this non-temporary texture. Resolve its handle on creation
+        // instead of synchronizing with Unity's render thread after every HUD blit.
+        // Never retain handles for borrowed HDRP camera targets.
+        _hudLessNativePtr = rt.GetNativeTexturePtr();
+        if (_hudLessNativePtr == IntPtr.Zero)
+        {
+            rt.Release();
             Object.Destroy(rt);
             return false;
         }

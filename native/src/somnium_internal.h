@@ -433,6 +433,7 @@ private:
     bool d3d12DebugEnabled_ = false;
     bool bypassFgSwapChain_ = false;
     bool disableSwapChainProxy_ = false;
+    bool directStartForSettings_ = false;
     bool disableTearing_ = false;
     bool enableAntiLag2_ = true;
     bool enableHudLess_ = true;

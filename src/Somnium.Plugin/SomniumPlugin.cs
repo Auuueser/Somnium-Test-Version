@@ -86,7 +86,7 @@ internal sealed class SomniumFrameDriver : MonoBehaviour
         useGUILayout = false;
         _pipeline = pipeline;
         _overlay = overlay;
-        _menu = new SomniumQuickMenu(config);
+        _menu = new SomniumQuickMenu(config, pipeline);
     }
 
     private void Update()

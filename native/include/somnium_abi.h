@@ -24,7 +24,8 @@ typedef enum SomniumStatusFlags : uint32_t
     SOMNIUM_STATUS_FSR_DEVICE_UNSUPPORTED = 1u << 10,
     SOMNIUM_STATUS_UPSCALE_UNSUPPORTED    = 1u << 11,
     SOMNIUM_STATUS_FG_UNSUPPORTED         = 1u << 12,
-    SOMNIUM_STATUS_UPSCALE_FALLBACK       = 1u << 13
+    SOMNIUM_STATUS_UPSCALE_FALLBACK       = 1u << 13,
+    SOMNIUM_STATUS_FG_DIRECT_START        = 1u << 14
 } SomniumStatusFlags;
 
 typedef enum SomniumFrameFlags : uint32_t

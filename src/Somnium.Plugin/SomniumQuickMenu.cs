@@ -19,6 +19,9 @@ internal sealed class SomniumQuickMenu : IDisposable
         (UpscaleQualityMode[])Enum.GetValues(typeof(UpscaleQualityMode));
 
     private readonly SomniumConfig _config;
+    private readonly SomniumHdrpPipeline _pipeline;
+    private FrameGenerationRestart _pending;
+    private Text _notice = null!;
     private QuickMenuManager? _menu;
     private Font? _font;
     private RectTransform? _root;
@@ -27,9 +30,10 @@ internal sealed class SomniumQuickMenu : IDisposable
     private Action? _refresh;
     private bool _dirty;
 
-    public SomniumQuickMenu(SomniumConfig config)
+    public SomniumQuickMenu(SomniumConfig config, SomniumHdrpPipeline pipeline)
     {
         _config = config;
+        _pipeline = pipeline;
         _config.Changed += Invalidate;
     }
 
@@ -69,10 +73,24 @@ internal sealed class SomniumQuickMenu : IDisposable
         _entry.anchoredPosition = new Vector2(-18, -top);
         if (!_panel.gameObject.activeSelf) return;
 
+        var pending = _pipeline.PendingRestart;
+        if (_dirty || pending != _pending)
+        {
+            _pending = pending;
+            _notice.text = pending switch
+            {
+                FrameGenerationRestart.EnableGeneration =>
+                    T("已保存，重启游戏后开启帧生成。", "Restart the game to enable frame generation."),
+                FrameGenerationRestart.RestoreDirectOutput =>
+                    T("帧生成已停止，重启游戏可恢复原生输出。", "FG stopped. Restart to restore native output."),
+                _ => string.Empty
+            };
+            _panel.sizeDelta = new Vector2(374, pending == FrameGenerationRestart.None ? 330 : 364);
+        }
         var size = _root.rect.size;
         // Reserve the left side for the game's Resume / Settings buttons.
         float width = Mathf.Max(size.x * .42f - 76, 280);
-        float scale = Mathf.Clamp(Mathf.Min(width / 374, (size.y - 32) / 330), .25f, 1);
+        float scale = Mathf.Clamp(Mathf.Min(width / 374, (size.y - 32) / _panel.sizeDelta.y), .25f, 1);
         _panel.localScale = new Vector3(scale, scale, 1);
         var mouse = Mouse.current;
         if (mouse != null && mouse.leftButton.wasPressedThisFrame)
@@ -138,6 +156,11 @@ internal sealed class SomniumQuickMenu : IDisposable
         _refresh += () => quality.text = ModeLabel();
         Toggle(234, "Anti-Lag 2", "AMD Anti-Lag 2", _config.AntiLag2Enabled);
         Toggle(280, "FPS", T("帧率显示", "FPS overlay"), _config.OverlayEnabled);
+        _notice = Label(_panel, "", 10, 324, 354, 34, 14);
+        _notice.color = Accent;
+        _notice.resizeTextForBestFit = true;
+        _notice.resizeTextMinSize = 11;
+        _notice.resizeTextMaxSize = 14;
         _panel.gameObject.SetActive(false);
     }
 

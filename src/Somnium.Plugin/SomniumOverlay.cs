@@ -14,6 +14,9 @@ internal sealed class SomniumOverlay
     private GUIStyle? _boxStyle;
     private GUIStyle? _textStyle;
     private SomniumRuntimeStatus _cachedStatus;
+    private int _lastSampleFrame;
+    private float _lastSampleTime;
+    private float _renderFps;
     private float _nextStatusPollTime;
     private string _cachedOverlayText = string.Empty;
     private static readonly Rect OverlayRect = new(12f, 12f, 600f, 138f);
@@ -39,6 +42,12 @@ internal sealed class SomniumOverlay
         if (Time.unscaledTime >= _nextStatusPollTime)
         {
             _nextStatusPollTime = Time.unscaledTime + 0.25f;
+            // Count game frames even when native presentation bypasses both FSR passes.
+            float now = Time.realtimeSinceStartup;
+            if (_lastSampleTime > 0 && now > _lastSampleTime)
+                _renderFps = (Time.frameCount - _lastSampleFrame) / (now - _lastSampleTime);
+            _lastSampleFrame = Time.frameCount;
+            _lastSampleTime = now;
             if (_native.TryGetRuntimeStatus(out _cachedStatus))
                 _popup.Observe(_cachedStatus);
             if (_config.OverlayEnabled.Value)
@@ -131,7 +140,15 @@ internal sealed class SomniumOverlay
         }
 
         string fgLine;
-        if (!_config.Enabled.Value || !_config.FrameGenerationEnabled.Value)
+        if (_pipeline.PendingRestart == FrameGenerationRestart.EnableGeneration)
+        {
+            fgLine = "FG: OFF (restart to enable)";
+        }
+        else if (_pipeline.PendingRestart == FrameGenerationRestart.RestoreDirectOutput)
+        {
+            fgLine = "FG: OFF (restart for native DX11 output)";
+        }
+        else if (!_config.Enabled.Value || !_config.FrameGenerationEnabled.Value)
         {
             fgLine = "FG: OFF";
         }
@@ -177,7 +194,9 @@ internal sealed class SomniumOverlay
                 : $"Display: {_cachedStatus.EffectivePresentedFps:0.0} FPS")
             : "Display: -- FPS";
 
-        string fpsLine = $"Render: {_pipeline.SmoothedRenderFps:0.0} FPS ({_pipeline.SmoothedFrameTimeMs:0.0}ms) | {displayFpsText}";
+        string fpsLine = _renderFps > 0 ? $"Render: {_renderFps:0.0} FPS ({1000f / _renderFps:0.0}ms)" : "Render: -- FPS";
+        if (flags.HasFlag(SomniumStatusFlags.D3D12SwapChainReady))
+            fpsLine += $" | {displayFpsText}";
 
         string diagLine = $"HUD: {_pipeline.ActiveHudTextureSummary} | MV:{(_pipeline.LastMotionVectorsEnabled ? "ON" : "OFF")} | SR Ok:{_cachedStatus.UpscaleDispatchCount} Fail:{_cachedStatus.UpscaleFailureCount}";
 

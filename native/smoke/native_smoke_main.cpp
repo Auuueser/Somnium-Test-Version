@@ -417,6 +417,13 @@ int main(int argc, char** argv)
     bool missingRuntime = false;
     for (int i = 1; i < argc; ++i)
     {
+        if (std::strcmp(argv[i], "--startup") == 0)
+        {
+            SomniumRuntimeStatus status{};
+            if (Somnium_GetRuntimeStatus(&status) != 0) return 1;
+            std::puts((status.statusFlags & SOMNIUM_STATUS_FG_DIRECT_START) ? "DIRECT" : "DEFAULT");
+            return 0;
+        }
         if (std::strcmp(argv[i], "--missing-runtime") == 0) missingRuntime = true;
         if (std::strcmp(argv[i], "--protection") == 0) return TestRenderProtection();
         if (std::strcmp(argv[i], "--sidecar") == 0)

@@ -21,6 +21,8 @@ public enum SomniumStatusFlags : uint
     UpscaleUnsupported = 1u << 11,
     FrameGenUnsupported = 1u << 12,
     UpscaleFallback = 1u << 13,
+    // The profile deliberately started with native DX11 presentation.
+    FrameGenDirectStart = 1u << 14,
 }
 
 [Flags]
