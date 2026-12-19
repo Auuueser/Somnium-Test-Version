@@ -43,6 +43,12 @@ This removes only the script-installed proxy. Disable Somnium separately in the 
 .\scripts\Deploy-Somnium.ps1 -GameDir $env:LC_GAME_DIR -UninstallProxy
 ```
 
+### Radeon 帧生成对照测试 / Radeon Frame Generation comparison
+
+在同一存档、视角和画质下分别重启测试。默认启用优化，设置进程环境变量 `SOMNIUM_DISABLE_RADEON_DX11_CHAIN=1` 可临时关闭。对比游戏渲染帧率和 PresentMon 记录的游戏输出帧率。优化只在 Radeon 的原生 DX11 渲染与 DX12 帧生成同时使用时生效。
+
+Restart with the same save, view and graphics settings for each run. Set the process variable `SOMNIUM_DISABLE_RADEON_DX11_CHAIN=1` for the control run. Compare game render FPS and PresentMon submissions separately. With native DX11 rendering and DX12 Frame Generation on Radeon, Somnium keeps a small DX11 composition swap chain alive. It has no window and never presents a frame.
+
 ## Thunderstore
 
 ```powershell

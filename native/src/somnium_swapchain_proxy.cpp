@@ -30,6 +30,8 @@ public:
             if (!allocator) return;
         if (!CreateBridgedBackBuffer(desc_.Width, desc_.Height, desc_.Format))
             return;
+        if (isSidecarNativeDx11_ && runtime_->FrameGen().IsSwapChainWrapped())
+            InitRadeonDx11SwapChain();
         ready_ = true;
         runtime_->NotifySwapChainMetrics(desc_.Width, desc_.Height, desc_.Format, desc_.BufferCount, allowTearing_);
         LogInfo("SomniumSwapChainProxy active (%s mode, %ux%u, fmt=%u, buffers=%u, allowTearing=%d).",
@@ -281,6 +283,44 @@ public:
     }
 
 private:
+    // With only a DX12 swap chain, the RX 7900 XTX renders Unity's DX11 work
+    // considerably more slowly. Keeping a small composition chain on the actual
+    // DX11 device restores throughput. It has no window or visual, is never
+    // presented, and stays independent of the game's resize and frame counters.
+    void InitRadeonDx11SwapChain()
+    {
+        ComPtr<IDXGIDevice> device;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC desc{};
+        if (FAILED(dev11_5_.As(&device)) || FAILED(device->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetDesc(&desc)) || desc.VendorId != 0x1002)
+            return;
+
+        wchar_t disabled[2]{};
+        if (GetEnvironmentVariableW(L"SOMNIUM_DISABLE_RADEON_DX11_CHAIN", disabled, 2) == 1 && disabled[0] == L'1')
+            return;
+
+        ComPtr<IDXGIFactory2> factory;
+        if (FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))))
+            return;
+
+        DXGI_SWAP_CHAIN_DESC1 d{};
+        d.Width = d.Height = 4;
+        d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        d.SampleDesc.Count = 1;
+        d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        d.BufferCount = 2;
+        d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        d.Scaling = DXGI_SCALING_STRETCH;
+        d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        const HRESULT hr = factory->CreateSwapChainForComposition(
+            dev11_5_.Get(), &d, nullptr, &radeonDx11Chain_);
+        if (FAILED(hr))
+            LogWarn("Optional Radeon DX11 composition chain unavailable (hr=0x%08X).", static_cast<unsigned>(hr));
+        else
+            LogInfo("Radeon DX11 composition chain ready (no presentation).");
+    }
+
     void InitCopyObjects()
     {
         ID3D12Device* dev12 = runtime_ ? runtime_->GetD3D12Device() : nullptr;
@@ -727,6 +767,7 @@ private:
     // Native DX11 + Sidecar DX12 double-buffered shared backbuffers & fence
     static constexpr uint32_t kSharedBackBufferCount = 2;
     ComPtr<ID3D11Device5> dev11_5_;
+    ComPtr<IDXGISwapChain1> radeonDx11Chain_;
     ComPtr<ID3D11DeviceContext4> ctx11_4_;
     ComPtr<ID3D11Texture2D> sharedBackBuffer11_[kSharedBackBufferCount];
     ComPtr<ID3D12Resource> sharedBackBuffer12_[kSharedBackBufferCount];
