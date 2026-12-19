@@ -105,13 +105,17 @@ public sealed class ProxyInstallerTests : IDisposable
             File.WriteAllBytes(Path.Combine(_root.FullName, name), _payload);
             text.AppendLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(_payload)) + " " + name);
         }
-        bool Valid() => ProxyInstaller.VerifyRuntime(_root.FullName, new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text.ToString())));
-        Assert.True(Valid());
+        bool Valid(out string detail) => ProxyInstaller.VerifyRuntime(_root.FullName,
+            new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text.ToString())), out detail);
+        Assert.True(Valid(out var detail));
+        Assert.Empty(detail);
         var path = Path.Combine(_root.FullName, "amd_fidelityfx_upscaler_dx12.dll");
         File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
-        Assert.False(Valid());
+        Assert.False(Valid(out detail));
+        Assert.Equal($"checksum mismatch: {path}", detail);
         File.Delete(path);
-        Assert.False(Valid());
+        Assert.False(Valid(out detail));
+        Assert.Equal($"missing file: {path}", detail);
     }
 
     [Fact]

@@ -34,8 +34,12 @@ public static class ProxyInstaller
         return BitConverter.ToString(hash.ComputeHash(data)).Replace("-", "");
     }
 
-    public static bool VerifyRuntime(string directory, Stream? manifest)
+    public static bool VerifyRuntime(string directory, Stream? manifest) =>
+        VerifyRuntime(directory, manifest, out _);
+
+    public static bool VerifyRuntime(string directory, Stream? manifest, out string reason)
     {
+        reason = "invalid or incomplete embedded runtime manifest";
         if (manifest == null) return false;
         using var reader = new StreamReader(manifest);
         var expected = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase)
@@ -47,11 +51,21 @@ public static class ProxyInstaller
         {
             if (line.Length < 66 || line[64] != ' ' || !expected.Remove(line.Substring(65))) return false;
             var path = Path.Combine(directory, line.Substring(65));
-            if (!File.Exists(path)) return false;
+            if (!File.Exists(path))
+            {
+                reason = $"missing file: {path}";
+                return false;
+            }
             using var file = File.OpenRead(path);
-            if (Digest(file) != line.Substring(0, 64)) return false;
+            if (Digest(file) != line.Substring(0, 64))
+            {
+                reason = $"checksum mismatch: {path}";
+                return false;
+            }
         }
-        return expected.Count == 0;
+        if (expected.Count != 0) return false;
+        reason = string.Empty;
+        return true;
     }
 
     // A shared install belongs to the game, not the last profile that ran.

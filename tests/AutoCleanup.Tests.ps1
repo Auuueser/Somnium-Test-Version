@@ -10,7 +10,7 @@ $exe = Join-Path $lab 'Lethal Company.exe'
 $proxy = Join-Path $lab 'd3d11.dll'
 $record = Join-Path $lab 'Somnium.d3d11.install'
 $helper = Join-Path $lab 'Somnium.Uninstall.ps1'
-$first = Join-Path $lab 'first\Somnium.dll'
+$first = Join-Path $lab 'first\BepInEx\plugins\Somnium.dll'
 $second = Join-Path $lab 'second\Somnium.dll'
 $gate = Join-Path $lab 'exit'
 function Start-Fixture {
@@ -82,13 +82,14 @@ class Game {
     [IO.File]::WriteAllBytes($helper, $original)
     [IO.File]::WriteAllLines($record, [string[]]$receipt)
     $running = Start-Fixture
-    New-Item -ItemType Directory "$lab\first" | Out-Null
+    [IO.Directory]::CreateDirectory((Split-Path $first)) | Out-Null
     [IO.File]::WriteAllText($first, 'reinstalled')
     Stop-Fixture $running
     Start-Sleep -Seconds 7
     Assert-Preserved
     [IO.File]::Delete($first)
-    [IO.Directory]::Delete("$lab\first")
+    $other = Join-Path (Split-Path $first) 'OtherMod.dll'
+    [IO.File]::WriteAllText($other, 'unrelated')
     $running = Start-Fixture
     [IO.File]::AppendAllText($record, "$lab\other\Somnium.dll" + [Environment]::NewLine)
     Stop-Fixture $running
@@ -112,6 +113,7 @@ class Game {
     foreach ($path in $proxy,$record,$helper) {
         if (Test-Path -LiteralPath $path) { throw "Leftover file $path" }
     }
+    if ([IO.File]::ReadAllText($other) -ne 'unrelated') { throw 'Shared plugin directory changed' }
     Write-Host 'PASS - shared, disabled, reinstalled, changed script/receipt and last profile removed on exit.'
 } finally {
     if ((Split-Path -Parent $lab) -eq "$root\artifacts" -and (Split-Path -Leaf $lab) -match '^cleanup-test-[0-9a-f]{32}$') {

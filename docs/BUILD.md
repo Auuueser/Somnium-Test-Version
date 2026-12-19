@@ -24,12 +24,18 @@ dotnet test tests\Somnium.Core.Tests\Somnium.Core.Tests.csproj -c Release
 .\tests\AutoCleanup.Tests.ps1
 ```
 
+## 手动安装 / Manual install
+
+把压缩包内 `plugins` 下的全部内容解压到当前配置的 `BepInEx/plugins/Somnium/`。支持自定义目录、嵌套目录和直接放入 `plugins`，保留 `native` 和 `proxy` 的内部结构。每个配置只留一份启用的 `Somnium.dll`。若帧生成组件加载失败，在当前配置的 `BepInEx/LogOutput.log` 搜索 `[Somnium.FG.Setup]`。
+
+Extract the contents of the ZIP's `plugins` directory to `BepInEx/plugins/Somnium/` in the active profile. Custom folders, nested folders and the plugins root also work. Keep the `native` and `proxy` subfolders intact and only one active copy of `Somnium.dll` per profile. For component setup failures, search the profile's `BepInEx/LogOutput.log` for `[Somnium.FG.Setup]`.
+
 <a id="cleanup"></a>
 ## 更新与卸载 / Update or uninstall
 
-卸载所有已登记配置中的 Somnium 后，启动并退出游戏一次。自动安装的组件会在退出约 5 秒后清理。只要还有模组目录，组件就会保留。无需常驻程序。
+卸载所有已登记配置中的 Somnium 后，启动并退出游戏一次。自动安装的组件会在退出约 5 秒后清理。仍有 Somnium 主文件、核心库或原生库（含临时禁用的副本）时会保留组件。无需常驻程序。
 
-After uninstalling Somnium from all registered profiles, launch and exit the game once. Cleanup runs about five seconds after exit and skips profiles that still have a mod folder. No persistent background process is required.
+After uninstalling Somnium from all registered profiles, launch and exit the game once. Cleanup runs about five seconds after exit and stops if a Somnium plugin, core or native DLL remains, including disabled copies. No persistent background process is required.
 
 自动安装时会在游戏目录写入 `Somnium.Uninstall.ps1` 和安装记录。确认卸载后，Windows PowerShell 会等游戏退出，复查文件，再一并移除组件、脚本和记录。若系统禁止运行脚本、需要立即清理或更换旧组件，先关闭游戏并卸载各配置中的模组。可在允许执行脚本时将 [Remove-SomniumProxy.ps1](../scripts/Remove-SomniumProxy.ps1) 保存到游戏目录并运行下方命令。
 

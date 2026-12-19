@@ -64,10 +64,14 @@ foreach ($plugin in $lines[3..($lines.Count-1)]) {
         throw "Still in use. Uninstall Somnium from this profile first: $plugin"
     }
     if ($automatic) {
-        # Any remaining mod directory, including a disabled or incomplete install, vetoes removal.
-        try { [void][IO.File]::GetAttributes([IO.Path]::GetDirectoryName($plugin)); return }
-        catch [IO.DirectoryNotFoundException] {}
-        catch [IO.FileNotFoundException] {}
+        # Shared plugins/ folders can outlive Somnium. Match NoPluginFiles in cleanup.cpp.
+        $folder = [IO.Path]::GetDirectoryName($plugin)
+        foreach ($name in 'Somnium.dll','Somnium.Core.dll','Somnium.Native.dll','native\Somnium.Native.dll') {
+            $dir = [IO.Path]::GetDirectoryName([IO.Path]::Combine($folder, $name))
+            try {
+                if ([IO.Directory]::GetFileSystemEntries($dir, [IO.Path]::GetFileName($name) + '*').Length) { return }
+            } catch [IO.DirectoryNotFoundException] {}
+        }
     }
 }
 if ((Get-SomniumDigest $target) -ne $lines[1]) {

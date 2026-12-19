@@ -6,7 +6,9 @@
 
 #include <mutex>
 #include <string>
-#include <initializer_list>
+#include <string_view>
+#include <vector>
+#include <memory>
 
 void ScheduleSomniumCleanup() noexcept;
 
@@ -40,14 +42,93 @@ PfnD3D11On12CreateDevice g_sys11On12CreateDevice = nullptr;
 PfnD3D11CreateDevice g_somniumCreateDevice = nullptr;
 PfnD3D11CreateDeviceAndSwapChain g_somniumCreateDeviceAndSwapChain = nullptr;
 
+// Queried by the managed plugin only when an installed proxy did not activate.
+// No log files or messages are created for vanilla or disabled profiles.
+const char* g_startup = "D3D11 entry point not called";
+DWORD g_startupError = 0;
+
+std::wstring Unavailable(const char* reason, DWORD error = 0)
+{
+    g_startup = reason;
+    g_startupError = error;
+    return {};
+}
+
 bool FileExistsW(const std::wstring& path)
 {
     DWORD attr = GetFileAttributesW(path.c_str());
-    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+bool LocalDirectory(const std::wstring& path)
+{
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) && !(attr & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+bool DisabledFolder(std::wstring_view name)
+{
+    for (const std::wstring_view suffix : {L".disabled", L".old"})
+        if (name.size() >= suffix.size() &&
+            !_wcsicmp(name.data() + name.size() - suffix.size(), suffix.data())) return true;
+    return !_wcsicmp(name.data(), L"disabled") || !_wcsicmp(name.data(), L"disabled-mods");
+}
+
+// Match the plugin's actual installation layout, including ZIPs extracted one
+// level too deep. Never combine files from different directories or profiles.
+std::wstring FindProfileNative(const std::wstring& root)
+{
+    const auto plugins = root + L"\\plugins";
+    if (!LocalDirectory(plugins))
+        return Unavailable("plugins directory missing or linked");
+
+    std::vector<std::wstring> pending{plugins};
+    std::wstring folder;
+    while (!pending.empty())
+    {
+        auto path = std::move(pending.back());
+        pending.pop_back();
+        WIN32_FIND_DATAW entry{};
+        HANDLE h = FindFirstFileExW((path + L"\\*").c_str(), FindExInfoBasic, &entry,
+                                    FindExSearchNameMatch, nullptr, 0);
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            const DWORD error = GetLastError();
+            if (error == ERROR_FILE_NOT_FOUND) continue;
+            return Unavailable("cannot read plugin tree", error);
+        }
+        std::unique_ptr<void, decltype(&FindClose)> search(h, FindClose);
+        do
+        {
+            if (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+            const auto* name = entry.cFileName;
+            if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            {
+                if (wcscmp(name, L".") && wcscmp(name, L"..") && !DisabledFolder(name))
+                    pending.push_back(path + L"\\" + name);
+            }
+            else if (!_wcsicmp(name, L"Somnium.dll"))
+            {
+                if (!folder.empty()) return Unavailable("multiple Somnium.dll copies in active profile");
+                folder = path;
+            }
+        } while (FindNextFileW(h, &entry));
+        const DWORD error = GetLastError();
+        if (error != ERROR_NO_MORE_FILES) return Unavailable("incomplete plugin scan", error);
+    }
+    if (folder.empty()) return Unavailable("Somnium.dll not found in active profile");
+    if (!FileExistsW(folder + L"\\Somnium.Core.dll"))
+        return Unavailable("Somnium.Core.dll missing or linked");
+    const auto native = folder + L"\\native";
+    if (LocalDirectory(native) && FileExistsW(native + L"\\Somnium.Native.dll"))
+        return native + L"\\Somnium.Native.dll";
+    if (FileExistsW(folder + L"\\Somnium.Native.dll")) return folder + L"\\Somnium.Native.dll";
+    return Unavailable("Somnium.Native.dll missing or linked");
 }
 
 std::wstring FindSomniumNativeDllPath()
 {
+    g_startup = "invalid or disabled launch profile";
     // Respect explicit kill-switch
     wchar_t disableBuf[16]{};
     if (GetEnvironmentVariableW(L"SOMNIUM_DISABLE", disableBuf, 16) > 0 && disableBuf[0] == L'1')
@@ -114,16 +195,7 @@ std::wstring FindSomniumNativeDllPath()
         root = exe.substr(0, exe.find_last_of(L"\\/")) + L"\\BepInEx";
     }
 
-    for (const auto* folder : { L"Aueser-Somnium", L"Auuueser-Somnium", L"Somnium" })
-    {
-        const std::wstring plugin = root + L"\\plugins\\" + folder + L"\\";
-        if (!FileExistsW(plugin + L"Somnium.dll") || !FileExistsW(plugin + L"Somnium.Core.dll"))
-            continue;
-        const std::wstring native = plugin + L"native\\Somnium.Native.dll";
-        if (FileExistsW(native)) return native;
-        if (FileExistsW(plugin + L"Somnium.Native.dll")) return plugin + L"Somnium.Native.dll";
-    }
-    return {};
+    return FindProfileNative(root);
 }
 
 void EnsureProxyInitialized()
@@ -144,7 +216,9 @@ void EnsureProxyInitialized()
         g_sys11On12CreateDevice = reinterpret_cast<PfnD3D11On12CreateDevice>(GetProcAddress(g_sysD3D11, "D3D11On12CreateDevice"));
     }
 
-    std::wstring somniumPath = FindSomniumNativeDllPath();
+    std::wstring somniumPath;
+    try { somniumPath = FindSomniumNativeDllPath(); }
+    catch (...) { Unavailable("plugin search failed"); }
     if (!somniumPath.empty())
     {
         g_somniumNative = LoadLibraryExW(
@@ -156,9 +230,11 @@ void EnsureProxyInitialized()
         {
             g_somniumCreateDevice = reinterpret_cast<PfnD3D11CreateDevice>(GetProcAddress(g_somniumNative, "SomniumProxy_D3D11CreateDevice"));
             g_somniumCreateDeviceAndSwapChain = reinterpret_cast<PfnD3D11CreateDeviceAndSwapChain>(GetProcAddress(g_somniumNative, "SomniumProxy_D3D11CreateDeviceAndSwapChain"));
+            g_startup = g_somniumCreateDevice && g_somniumCreateDeviceAndSwapChain
+                ? "native module loaded but device not intercepted" : "native entry points missing";
         }
+        else Unavailable("Somnium.Native.dll load failed", GetLastError());
     }
-
     else
     {
         // Some launchers leave empty values when clearing inherited overrides.
@@ -173,6 +249,13 @@ void EnsureProxyInitialized()
 } // namespace
 
 extern "C" {
+
+const char* WINAPI SomniumProxy_GetStartupStatus(DWORD* error)
+{
+    std::lock_guard<std::mutex> lock(g_initMutex);
+    if (error) *error = g_startupError;
+    return g_startup;
+}
 
 HRESULT WINAPI Proxy_D3D11CreateDevice(
     IDXGIAdapter* pAdapter,

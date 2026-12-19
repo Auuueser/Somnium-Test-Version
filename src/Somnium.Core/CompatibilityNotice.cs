@@ -97,8 +97,8 @@ public sealed class CompatibilityNotice
                 ("Existing d3d11.dll kept", "File conflict. Frame generation is off.");
 
         if (Visible == CompatibilityIssue.ProxyInactive)
-            return chinese ? ("帧生成组件未加载", "请检查当前配置中的 Somnium 安装目录。") :
-                ("Frame generation not loaded", "Check the Somnium folder in this profile.");
+            return chinese ? ("帧生成组件未加载", "请在 BepInEx/LogOutput.log 搜索 Somnium.FG.Setup。") :
+                ("Frame generation not loaded", "Search BepInEx/LogOutput.log for Somnium.FG.Setup.");
 
         if (Visible == CompatibilityIssue.InstallFailed)
             return chinese ? ("帧生成组件安装失败", "请检查模组文件和游戏目录的写入权限。") :

@@ -13,8 +13,14 @@ class TestProfile {
  [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter,int driver,IntPtr software,uint flags,IntPtr levels,uint count,uint sdk,IntPtr device,IntPtr level,IntPtr context);
  [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]static extern IntPtr GetModuleHandle(string name);
  [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]static extern uint GetModuleFileName(IntPtr dll, StringBuilder path, int length);
- static void Main() {
+ [DllImport("d3d11.dll")] static extern IntPtr SomniumProxy_GetStartupStatus(out uint error);
+ static void Main(string[] args) {
   D3D11CreateDevice(IntPtr.Zero,1,IntPtr.Zero,0,IntPtr.Zero,0,7,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+  if(Array.IndexOf(args,"--reason")>=0){
+   uint error;
+   Console.WriteLine(Marshal.PtrToStringAnsi(SomniumProxy_GetStartupStatus(out error)));
+   return;
+  }
   var buf=new StringBuilder(2048);
   var mod=GetModuleHandle("Somnium.Native.dll");
   if(mod!=IntPtr.Zero)GetModuleFileName(mod,buf,2048);
@@ -60,7 +66,35 @@ Assert-SomniumProfile 'not loaded' @("$target=$empty")
 Assert-SomniumProfile 'not loaded' @('--doorstop-enabled=false')
 Assert-SomniumProfile 'not loaded' @($target,'invalid')
 Assert-SomniumProfile "profile\$relative" @("$target=$active")
-'PASS - enabled, disabled, malformed, incomplete, manual and mixed profile loads.'
+$i = 0
+foreach($layout in '','plugins','Somnium-1.0.0','Somnium-1.0.0\plugins','Custom Folder\mods\Nested','Auuueser-Somnium','Somnium'){
+    $i++
+    $manual = "manual$i\BepInEx"
+    $preloader = "$lab\$manual\core\BepInEx.Preloader.dll"
+    $folder = "$manual\plugins"
+    if ($layout) { $folder += "\$layout" }
+    $dest = "$lab\$folder"
+    [IO.Directory]::CreateDirectory($dest) | Out-Null
+    # Native discovery does not need the large AMD runtime files to test the path.
+    $source = "$lab\staging\Aueser-Somnium"
+    Copy-Item -LiteralPath "$source\Somnium.dll","$source\Somnium.Core.dll" -Destination $dest
+    [IO.Directory]::CreateDirectory("$dest\native") | Out-Null
+    Copy-Item -LiteralPath "$source\native\Somnium.Native.dll" -Destination "$dest\native"
+    Assert-SomniumProfile "$folder\native\Somnium.Native.dll" @($target,$preloader)
+}
+Rename-Item -LiteralPath "$dest\Somnium.dll" -NewName 'Somnium.dll.disabled'
+Assert-SomniumProfile 'not loaded' @($target,$preloader)
+Rename-Item -LiteralPath "$dest\Somnium.dll.disabled" -NewName 'Somnium.dll'
+Rename-Item -LiteralPath "$dest\native\Somnium.Native.dll" -NewName 'Somnium.Native.dll.old'
+Assert-SomniumProfile 'Somnium.Native.dll missing or linked' @($target,$preloader,'--reason')
+Rename-Item -LiteralPath "$dest\native\Somnium.Native.dll.old" -NewName 'Somnium.Native.dll'
+Copy-Item -LiteralPath $dest -Destination "$lab\$manual\plugins\duplicate" -Recurse
+Assert-SomniumProfile 'not loaded' @($target,$preloader)
+Assert-SomniumProfile 'multiple Somnium.dll copies in active profile' @($target,$preloader,'--reason')
+Rename-Item -LiteralPath "$lab\$manual\plugins\duplicate" -NewName 'duplicate.disabled'
+Assert-SomniumProfile "$folder\native\Somnium.Native.dll" @($target,$preloader)
+Assert-SomniumProfile "profile\$relative" @($target,$active)
+'PASS - profile isolation, disabled, malformed, incomplete, flat, nested, custom and duplicate installs.'
 } finally {
     if ((Split-Path -Parent $lab) -eq (Join-Path $root 'artifacts') -and
         (Split-Path -Leaf $lab) -match '^profile-test-[a-f0-9]{32}$') {

@@ -43,6 +43,26 @@ std::wstring Digest(HANDLE file, std::string& bytes, DWORD limit)
     return result;
 }
 
+// A manual install may share plugins/ with unrelated mods. Check Somnium's
+// files (including .disabled and .old) instead of requiring an empty folder.
+// Keep this check paired with the post-exit check in Remove-SomniumProxy.ps1.
+bool NoPluginFiles(const std::wstring& folder)
+{
+    for (auto name : { L"Somnium.dll*", L"Somnium.Core.dll*", L"Somnium.Native.dll*", L"native\\Somnium.Native.dll*" })
+    {
+        WIN32_FIND_DATAW data{};
+        HANDLE search = FindFirstFileW((folder + L"\\" + name).c_str(), &data);
+        if (search != INVALID_HANDLE_VALUE)
+        {
+            FindClose(search);
+            return false;
+        }
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
+    }
+    return true;
+}
+
 bool ProfilesRemoved(const std::string& bytes, const std::wstring& target, std::wstring& digest)
 {
     if (bytes.find('\0') != std::string::npos || !bytes.ends_with("\r\n")) return false;
@@ -61,16 +81,14 @@ bool ProfilesRemoved(const std::string& bytes, const std::wstring& target, std::
     if (!next() || line != L"Somnium proxy v2 " SOMNIUM_CLEANUP_HASH || !next()) return false;
     digest = line;
     if (digest.size() != 64 || !next() || _wcsicmp(line.c_str(), target.c_str())) return false;
-    // A disabled or partially updated mod may still have its folder. Leave it alone.
+    // A disabled or partially updated mod still owns the component.
     do
     {
         if (!next() || line.size() < 16 || line[1] != L':' || line[2] != L'\\' ||
             GetDriveTypeW(line.substr(0, 3).c_str()) != DRIVE_FIXED ||
             _wcsicmp(PathFindFileNameW(line.c_str()), L"Somnium.dll")) return false;
         line.resize(line.rfind(L'\\'));
-        if (GetFileAttributesW(line.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
-        DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
+        if (!NoPluginFiles(line)) return false;
     } while (lines.peek() != std::wistream::traits_type::eof());
     return true;
 }

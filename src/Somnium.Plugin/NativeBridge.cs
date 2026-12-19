@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using BepInEx;
 using BepInEx.Logging;
 using Somnium.Core;
 
@@ -114,6 +115,29 @@ internal sealed class NativeBridge : IDisposable
         }
     }
 
+    // Only query a loaded, matching proxy. Do not load another DLL for diagnostics.
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate IntPtr StartupStatus(out uint error);
+
+    private static string InactiveReason(string target)
+    {
+        var module = GetModuleHandleW(target);
+        if (module == IntPtr.Zero) return "matching d3d11.dll on disk but not loaded by the game";
+        var address = GetProcAddress(module, "SomniumProxy_GetStartupStatus");
+        if (address == IntPtr.Zero) return "startup status unavailable";
+        var query = Marshal.GetDelegateForFunctionPointer<StartupStatus>(address);
+        var reason = Marshal.PtrToStringAnsi(query(out var error));
+        return error == 0 ? reason ?? "unknown startup issue" : $"{reason} (Win32={error})";
+    }
+
+    private void LogSetupIssue(string reason)
+    {
+        var target = Path.Combine(Paths.GameRootPath, "d3d11.dll");
+        _logger.LogWarning($"[Somnium.FG.Setup] {Setup}: {reason}. " +
+            $"Profile plugins='{Paths.PluginPath}', Somnium='{_pluginDirectory}', component='{target}', " +
+            $"proxyActive={(StatusFlags & SomniumStatusFlags.ProxyActive) != 0}.");
+    }
+
     public void EnsureFrameGenerationComponent(bool enabled, bool generation)
     {
         if (Setup != ProxySetup.None || _profileChecked ||
@@ -132,26 +156,37 @@ internal sealed class NativeBridge : IDisposable
                 _profileChecked = true;
                 using var current = assembly.GetManifestResourceStream("Somnium.Proxy.d3d11.dll");
                 if (current != null) Setup = ProxyInstaller.RegisterProfile(executable, plugin, current);
+                if (enabled && generation && Setup == ProxySetup.Outdated)
+                    LogSetupIssue("installed component differs from this package");
                 return;
             }
             if (!ProxyInstaller.Requested(enabled, generation, StatusFlags)) return;
             using var bundled = assembly.GetManifestResourceStream("Somnium.Proxy.d3d11.dll");
             using var manifest = assembly.GetManifestResourceStream("Somnium.runtime");
-            if (bundled == null || !TryGetRuntimeStatus(out var status) ||
-                !ProxyInstaller.RuntimeReady(status) ||
-                !ProxyInstaller.VerifyRuntime(Path.Combine(_pluginDirectory, "native"), manifest))
+            using var cleanup = assembly.GetManifestResourceStream("Somnium.Uninstall.ps1");
+            string? reason = null;
+            if (bundled == null || cleanup == null) reason = "missing embedded component";
+            else if (!ProxyInstaller.VerifyRuntime(Path.Combine(_pluginDirectory, "native"), manifest, out var detail))
+                reason = detail;
+            else if (!TryGetRuntimeStatus(out var status)) reason = "native runtime status unavailable";
+            else if (!ProxyInstaller.RuntimeReady(status))
+                reason = $"runtime not ready (ABI={status.AbiVersion}, flags={status.StatusFlags}, error={status.LastErrorCode})";
+            if (reason != null)
             {
                 Setup = ProxySetup.Incomplete;
-                _logger.LogWarning("Somnium runtime missing, incompatible or damaged. Game folder left unchanged.");
+                LogSetupIssue(reason);
                 return;
             }
             if (!ProxyInstaller.Requested(enabled, generation, StatusFlags)) return;
-            using var cleanup = assembly.GetManifestResourceStream("Somnium.Uninstall.ps1");
             Setup = ProxyInstaller.Install(executable, bundled, plugin, cleanup);
             if (Setup == ProxySetup.Installed)
                 _logger.LogInfo("Installed the bundled Somnium d3d11.dll beside Lethal Company.exe. Restart the game once.");
+            else if (Setup == ProxySetup.AlreadyPresent)
+                LogSetupIssue(InactiveReason(Path.Combine(Paths.GameRootPath, "d3d11.dll")));
+            else if (Setup == ProxySetup.Conflict)
+                LogSetupIssue("different or linked d3d11.dll preserved");
             else
-                _logger.LogWarning($"Somnium frame generation setup: {Setup}. No existing d3d11.dll was replaced.");
+                LogSetupIssue("component installation did not complete");
         }
         catch (Exception ex)
         {
@@ -161,7 +196,7 @@ internal sealed class NativeBridge : IDisposable
                 return;
             }
             Setup = ProxySetup.Failed;
-            _logger.LogWarning($"Could not install the frame generation component: {ex.Message}");
+            LogSetupIssue(ex.Message);
         }
     }
 
@@ -339,6 +374,9 @@ internal sealed class NativeBridge : IDisposable
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr GetModuleHandleW(string lpModuleName);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Ansi)]
+    private static extern IntPtr GetProcAddress(IntPtr module, string name);
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibraryExW(string lpLibFileName, IntPtr hFile, uint dwFlags);
