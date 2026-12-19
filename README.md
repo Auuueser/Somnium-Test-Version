@@ -1,6 +1,6 @@
 <h1 align="center">Somnium</h1>
 
-<p align="center"><strong>Lethal Company with FSR 3/4 upscaling, frame generation and AMD Anti-Lag 2 for lower latency.</strong></p>
+<p align="center"><strong>为《致命公司》提供 FSR 3/4 超分辨率、原生抗锯齿、帧生成和 AMD Anti-Lag 2 低延迟。</strong></p>
 
 <p align="center">
   <img alt="版本 1.0.0" src="https://img.shields.io/badge/版本-1.0.0-E35B18?style=flat-square&amp;labelColor=24282C" height="22">
@@ -11,14 +11,19 @@
 
 <p align="center">
   <a href="https://github.com/Auuueser/Somnium-Test-Version"><img alt="源码 Source" src="https://img.shields.io/badge/源码-Source-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
+  <a href="CHANGELOG.md"><img alt="更新日志 Changelog" src="https://img.shields.io/badge/更新日志-Changelog-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
   <a href="docs/BUILD.md"><img alt="构建 Build" src="https://img.shields.io/badge/构建-Build-526D82?style=flat-square&amp;labelColor=24282C" height="22"></a>
   <a href="https://github.com/Auuueser/Somnium-Test-Version/issues"><img alt="反馈 Issues" src="https://img.shields.io/badge/反馈-Issues-C84C2F?style=flat-square&amp;labelColor=24282C" height="22"></a>
 </p>
 
+<p align="center"><strong>Lethal Company with FSR 3/4 upscaling, frame generation and AMD Anti-Lag 2 for lower latency.</strong></p>
+
 <details>
 <summary><strong>中文</strong></summary>
 
-为《致命公司》提供 FSR 3/4 超分辨率、原生抗锯齿、帧生成和 AMD Anti-Lag 2 低延迟。
+### 帧生成
+
+<img width="100%" src="assets/readme/v1.0.0/zh/frame-generation.webp" alt="环绕飞船时开启帧生成，右上角显示渲染帧率与含生成帧的输出帧率">
 
 ### 超分辨率
 
@@ -27,10 +32,6 @@
 ### 原生抗锯齿
 
 <img width="100%" src="assets/readme/v1.0.0/zh/native-aa.webp" alt="同为 1080p，放大 3.5 倍对比飞船终端按键边缘">
-
-### 帧生成
-
-<img width="100%" src="assets/readme/v1.0.0/zh/frame-generation.webp" alt="环绕飞船时开启帧生成，右上角显示渲染帧率与含生成帧的输出帧率">
 
 ### 显卡支持
 
@@ -55,6 +56,10 @@
 <details>
 <summary><strong>English</strong></summary>
 
+### Frame Generation
+
+<img width="100%" src="assets/readme/v1.0.0/en/frame-generation.webp" alt="Frame generation switched on during a camera orbit, with render FPS and total output FPS">
+
 ### Super Resolution
 
 <img width="100%" src="assets/readme/v1.0.0/en/super-resolution.webp" alt="Distant power lines at 3× zoom with stock rendering and FSR 4 Quality">
@@ -62,10 +67,6 @@
 ### Native AA
 
 <img width="100%" src="assets/readme/v1.0.0/en/native-aa.webp" alt="Terminal key edges at 3.5× zoom with Native AA off and on at 1080p">
-
-### Frame Generation
-
-<img width="100%" src="assets/readme/v1.0.0/en/frame-generation.webp" alt="Frame generation switched on during a camera orbit, with render FPS and total output FPS">
 
 ### GPU support
 
