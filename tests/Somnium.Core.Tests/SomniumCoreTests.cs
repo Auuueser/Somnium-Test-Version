@@ -6,6 +6,21 @@ namespace Somnium.Core.Tests;
 
 public class ResolutionPlannerTests
 {
+    [Theory]
+    [InlineData(UpscaleQualityMode.Quality, 1706, 960)]
+    [InlineData(UpscaleQualityMode.NativeAA, 2560, 1440)]
+    [InlineData(UpscaleQualityMode.Off, 2560, 1440)]
+    public void DefaultControl_KeepsPriorityWithOtherResolutionMods(UpscaleQualityMode mode, int width, int height)
+    {
+        var settings = new SomniumSettings();
+        var plan = ResolutionPlanner.ComputePlan(2560, 1440, OutputResolutionMode.Auto, 0, 0,
+            true, mode, 1.5f, settings.ResolutionControl, externalResolutionModPresent: true);
+
+        Assert.True(plan.ShouldResizeGameplayTexture);
+        Assert.Equal(width, plan.RenderWidth);
+        Assert.Equal(height, plan.RenderHeight);
+    }
+
     [Fact]
     public void QualityMode_2560x1440_ComputesEvenScaledDimensions()
     {

@@ -12,7 +12,7 @@ namespace Somnium.Plugin;
 /// Manages gameplay and terminal RenderTexture dimensions directly via publicized game types
 /// (no FixCameraResolution or HDLethalCompany required, while remaining backward-compatible with both).
 /// </summary>
-internal sealed class SomniumResolutionController
+internal sealed class SomniumResolutionController : IDisposable
 {
     private readonly ManualLogSource _logger;
     private readonly bool _externalResolutionModPresent;
@@ -20,7 +20,7 @@ internal sealed class SomniumResolutionController
 
     private ResolutionPlan _currentPlan;
     private bool _hasPlan;
-    private bool _ownsTextures;
+    private readonly ResolutionCompatibility _compatibility;
     private int _lastSceneHandle = int.MinValue;
     private Terminal[]? _cachedTerminals;
 
@@ -30,6 +30,7 @@ internal sealed class SomniumResolutionController
     public SomniumResolutionController(ManualLogSource logger)
     {
         _logger = logger;
+        _compatibility = new ResolutionCompatibility(logger);
         _externalResolutionModPresent =
             Chainloader.PluginInfos.ContainsKey(SomniumConstants.FixCameraResolutionsGuid) ||
             Chainloader.PluginInfos.ContainsKey(SomniumConstants.HdLethalCompanyGuid) ||
@@ -59,7 +60,7 @@ internal sealed class SomniumResolutionController
 
         if (!plan.ShouldResizeGameplayTexture)
         {
-            if (_ownsTextures)
+            if (_originals.Count != 0)
             {
                 Restore();
             }
@@ -75,6 +76,8 @@ internal sealed class SomniumResolutionController
 
         bool planChanged = !_hasPlan || !_currentPlan.Equals(plan);
         bool resizedAny = false;
+
+        _compatibility.SetOwner(settings.ResolutionControl == ResolutionControlMode.SomniumOwned ? this : null);
 
         // 1. Primary gameplay RenderTexture owned by IngamePlayerSettings (O(1) per-frame guard against FixCameraResolutions / SetPixelResolution)
         IngamePlayerSettings? gameSettings = IngamePlayerSettings.Instance;
@@ -137,16 +140,57 @@ internal sealed class SomniumResolutionController
         return plan;
     }
 
+    internal bool Owns(RenderTexture target) =>
+        _originals.TryGetValue(target.GetInstanceID(), out var record) && record.Texture == target;
+
+    // Called after LateUpdate, before HDRP calculates camera dimensions. Other mods may have
+    // replaced the texture or changed its size since the early update, even without a config event.
+    public void BeforeRender(SomniumSettings settings, Camera camera)
+    {
+        if (!_hasPlan || !_currentPlan.ShouldResizeGameplayTexture ||
+            settings.ResolutionControl != ResolutionControlMode.SomniumOwned) return;
+
+        var game = IngamePlayerSettings.Instance;
+        if (NeedsResize(camera.targetTexture) ||
+            (game != null && NeedsResize(game.playerGameplayScreenTex)))
+        {
+            Refresh(settings, camera);
+            return;
+        }
+
+        if (_cachedTerminals == null) return;
+        foreach (var terminal in _cachedTerminals)
+        {
+            if (terminal != null && (NeedsResize(terminal.playerScreenTex) || NeedsResize(terminal.playerScreenTexHighRes)))
+            {
+                Refresh(settings, camera);
+                return;
+            }
+        }
+    }
+
+    private bool NeedsResize(RenderTexture? rt) => rt != null &&
+        (rt.width != _currentPlan.RenderWidth || rt.height != _currentPlan.RenderHeight);
+
+    public void Dispose()
+    {
+        Restore();
+        _compatibility.Dispose();
+    }
+
     public void Restore()
     {
-        if (!_ownsTextures)
-            return;
+        _compatibility.SetOwner(null);
+        _hasPlan = false;
+        _cachedTerminals = null;
+        if (_originals.Count == 0) return;
 
         foreach (OriginalTextureRecord rec in _originals.Values)
         {
             try
             {
-                if (rec.Texture != null)
+                if (rec.Texture != null &&
+                    (rec.Texture.width != rec.OriginalWidth || rec.Texture.height != rec.OriginalHeight))
                 {
                     ResizeTextureStorage(rec.Texture, rec.OriginalWidth, rec.OriginalHeight);
                 }
@@ -158,8 +202,7 @@ internal sealed class SomniumResolutionController
         }
 
         _originals.Clear();
-        _ownsTextures = false;
-        _hasPlan = false;
+        ResetCameraAspects(null);
         _logger.LogInfo("Somnium restored original gameplay RenderTexture dimensions.");
     }
 
@@ -175,7 +218,6 @@ internal sealed class SomniumResolutionController
             return false;
 
         ResizeTextureStorage(rt, targetW, targetH);
-        _ownsTextures = true;
         return true;
     }
 

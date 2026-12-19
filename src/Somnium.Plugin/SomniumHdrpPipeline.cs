@@ -181,6 +181,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         _settings = initialSettings;
         EnsureCustomPassVolumes();
 
+        RenderPipelineManager.beginContextRendering += OnBeginContextRendering;
         RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
         RenderPipelineManager.endCameraRendering += OnEndCameraRendering;
         Canvas.willRenderCanvases += OnWillRenderCanvases;
@@ -214,6 +215,8 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     public void UpdateSettings(SomniumSettings settings)
     {
         _guard.Apply(settings);
+        if (settings.Enabled && settings.ResolutionControl != _settings.ResolutionControl)
+            _resController.Restore();
         _settings = settings;
         _frameTracker.ForceReset();
 
@@ -442,6 +445,12 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         }
 
         return cam.pixelWidth >= 160 && cam.pixelHeight >= 90;
+    }
+
+    private void OnBeginContextRendering(ScriptableRenderContext context, List<Camera> cameras)
+    {
+        if (_disposed || !_settings.Enabled || _boundCamera == null || !cameras.Contains(_boundCamera)) return;
+        _resController.BeforeRender(_settings, _boundCamera);
     }
 
     private void OnBeginCameraRendering(ScriptableRenderContext context, Camera camera)
@@ -1710,6 +1719,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
             return;
         _disposed = true;
 
+        RenderPipelineManager.beginContextRendering -= OnBeginContextRendering;
         RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
         RenderPipelineManager.endCameraRendering -= OnEndCameraRendering;
         Canvas.willRenderCanvases -= OnWillRenderCanvases;
@@ -1719,7 +1729,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
         RestoreGlobalAnisotropicFiltering();
         RestoreWorldTextFontAtlasFiltering();
         _hudPresenter.Restore();
-        _resController.Restore();
+        _resController.Dispose();
 
         DestroyRt(ref _opaqueStage);
         DestroyRt(ref _colorStage);

@@ -59,8 +59,8 @@ internal sealed class SomniumConfig
               "Master switch for Somnium (Super Resolution / FSR 3 Frame Generation / Anti-Lag 2)."));
 
         ResolutionControl = config.Bind("General", "ResolutionControl", ResolutionControlMode.SomniumOwned,
-            P("局内分辨率控制权：SomniumOwned=由 Somnium 独立接管（无需 FixCameraResolution/HDLethalCompany）；ExternalModCompatible=检测到上述画质Mod时礼让其分辨率；ObserveOnly=不改分辨率。",
-              "Gameplay render resolution ownership: SomniumOwned (standalone, no FCR/HDLC needed), ExternalModCompatible (yields to FCR/HDLC when installed), or ObserveOnly."));
+            P("SomniumOwned 由 Somnium 优先控制游戏分辨率，停用后交还。ExternalModCompatible 优先使用 FixCameraResolution 或 HDLethalCompany。ObserveOnly 不改分辨率。",
+              "SomniumOwned gives Somnium priority until disabled. ExternalModCompatible defers to FixCameraResolution or HDLethalCompany. ObserveOnly leaves resolution unchanged."));
 
         OutputMode = config.Bind("General", "OutputResolutionMode", OutputResolutionMode.Auto,
             P("输出分辨率模式：Auto=自动跟随当前显示器/窗口分辨率；Custom=使用下方自定义宽高。",
