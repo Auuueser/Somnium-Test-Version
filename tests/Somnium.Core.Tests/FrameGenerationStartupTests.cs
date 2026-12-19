@@ -5,6 +5,16 @@ namespace Somnium.Core.Tests;
 
 public class FrameGenerationStartupTests
 {
+    [Fact]
+    public void AsyncComputeIsOptInAndIndependentOfFrameGeneration()
+    {
+        var settings = new SomniumSettings();
+        Assert.False(settings.FrameGenAsyncCompute);
+        settings.FrameGenerationEnabled = false;
+        settings.FrameGenAsyncCompute = true;
+        Assert.False(settings.FrameGenerationEnabled);
+    }
+
     private const SomniumStatusFlags Direct = SomniumStatusFlags.ProxyActive | SomniumStatusFlags.FrameGenDirectStart;
     private const SomniumStatusFlags Wrapped = SomniumStatusFlags.ProxyActive |
         SomniumStatusFlags.D3D12SwapChainReady | SomniumStatusFlags.FsrFrameGenReady;

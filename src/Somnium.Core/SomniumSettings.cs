@@ -26,7 +26,8 @@ public sealed class SomniumSettings
     // Frame Generation (FSR 3)
     public bool FrameGenerationEnabled { get; set; } = true;
     public FrameGenUiMode FrameGenUiMode { get; set; } = FrameGenUiMode.HudLess;
-    public bool FrameGenAsyncCompute { get; set; } = false;
+    public const bool DefaultFrameGenAsyncCompute = false;
+    public bool FrameGenAsyncCompute { get; set; } = DefaultFrameGenAsyncCompute;
     public bool FrameGenBypassInMenus { get; set; } = true;
     public FrameGenDebugViewMode FrameGenDebugView { get; set; } = FrameGenDebugViewMode.None;
 

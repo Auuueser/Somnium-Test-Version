@@ -405,7 +405,17 @@ static bool TestFramePacing()
         sample(6, true) == FramePacing::Async &&
         window.Observe(false, true, 5) == FramePacing::Default &&
         sample(5, false) == FramePacing::Serial &&
-        window.Observe(true, false, 100) == FramePacing::Default;
+        sample(5, false, 130) == FramePacing::Serial &&
+        sample(5, false, 1) == FramePacing::SteadySerial &&
+        sample(6, false, 12) == FramePacing::Serial &&
+        sample(5, false, 12) == FramePacing::SteadySerial &&
+        sample(5, true) == FramePacing::Async &&
+        sample(5, false) == FramePacing::Serial &&
+        window.Observe(true, false, 100) == FramePacing::Default &&
+        sample(5, false, 180) == FramePacing::SteadySerial &&
+        sample(16, false, 64) == FramePacing::Default &&
+        sample(5, false, 64) == FramePacing::Serial &&
+        window.Observe(false, false, 5) == FramePacing::Default;
 }
 
 static int TestRenderProtection()

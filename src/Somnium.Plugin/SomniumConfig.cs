@@ -127,9 +127,9 @@ internal sealed class SomniumConfig
             P("帧生成 UI 防重影模式：HudLess=传入无 HUD 纯世界画布，保护准星与界面清晰不拉扯（推荐）；BackbufferOnly=直接对最终画面插帧。",
               "Frame Generation UI handling: HudLess (feeds clean world buffer to keep crosshairs/HUD sharp, recommended) or BackbufferOnly."));
 
-        FrameGenAsyncCompute = config.Bind("FrameGeneration", "AsyncCompute", false,
-            P("允许 FSR 3 帧生成在异步计算队列运行（D3D11On12 桥接模式下建议保持关闭以防驱动超时）。",
-              "Allow FSR 3 Frame Generation on async compute (keep OFF on D3D11On12 for stability)."));
+        FrameGenAsyncCompute = config.Bind("FrameGeneration", "AsyncCompute", SomniumSettings.DefaultFrameGenAsyncCompute,
+            P("异步计算。让补帧与下一帧的渲染并行，可能提高帧率，也会增加显存占用。仅在帧生成开启时生效。",
+              "Run Frame Generation alongside rendering the next frame. May increase FPS and uses more GPU memory. Requires Frame Generation."));
 
         FrameGenBypassInMenus = config.Bind("FrameGeneration", "BypassInMenus", true,
             P("在主菜单与加载界面自动旁路帧生成以防止界面闪烁。",

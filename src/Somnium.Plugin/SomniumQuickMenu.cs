@@ -11,6 +11,15 @@ namespace Somnium.Plugin;
 /// <summary>Lives with the local player's pause canvas. Uses the same entries as LethalConfig.</summary>
 internal sealed class SomniumQuickMenu : IDisposable
 {
+    private const int FirstRow = 50;
+    // Leave room for the restart notice above the game's subtitle area.
+    private const int RowHeight = 36;
+    private const int RowStep = RowHeight + 4;
+    private const int ButtonInset = (RowHeight - 32) / 2;
+    private const int ProviderRow = FirstRow + 3 * RowStep;
+    private const int QualityRow = ProviderRow + RowStep;
+    private const int PanelHeight = FirstRow + 8 * RowStep + 4;
+    private const int NoticeHeight = 34;
     private static readonly Color Accent = new(1f, .49f, .12f);
     private static readonly Color Surface = new(.20f, .13f, .10f);
     private static readonly Color Ink = new(.10f, .065f, .05f);
@@ -85,7 +94,7 @@ internal sealed class SomniumQuickMenu : IDisposable
                     T("帧生成已停止，重启游戏可恢复原生输出。", "FG stopped. Restart to restore native output."),
                 _ => string.Empty
             };
-            _panel.sizeDelta = new Vector2(374, pending == FrameGenerationRestart.None ? 376 : 410);
+            _panel.sizeDelta = new Vector2(374, PanelHeight + (pending == FrameGenerationRestart.None ? 0 : NoticeHeight));
         }
         var size = _root.rect.size;
         // Reserve the left side for the game's Resume / Settings buttons.
@@ -136,28 +145,29 @@ internal sealed class SomniumQuickMenu : IDisposable
         _entry = (RectTransform)entry.transform;
         DrawMonitor(_entry);
 
-        _panel = Rect(_root, "Quick settings", 76, 16, 374, 376, true);
+        _panel = Rect(_root, "Quick settings", 76, 16, 374, PanelHeight, true);
         Paint(_panel, new Color(.084f, .055f, .042f, .98f), true);
         Paint(Rect(_panel, "Accent", 0, 0, 374, 3), Accent);
         Label(_panel, "SOMNIUM", 16, 8, 228, 38, 21, false).fontStyle = FontStyle.Bold;
         var close = ButtonAt(_panel, "Close", 328, 11, 32, 30, () => _panel.gameObject.SetActive(false));
         Label(close.transform, "×", 0, 0, 32, 30, 22);
 
-        Toggle(50, "Enabled", T("模组开关", "Enable Somnium"), _config.Enabled);
-        Toggle(96, "Frame Generation", T("帧生成", "Frame generation"), _config.FrameGenerationEnabled);
-        Row(142, T("超分版本", "Upscaler"));
+        Toggle(FirstRow, "Enabled", T("模组开关", "Enable Somnium"), _config.Enabled);
+        Toggle(FirstRow + RowStep, "Frame Generation", T("帧生成", "Frame generation"), _config.FrameGenerationEnabled);
+        Toggle(FirstRow + 2 * RowStep, "Async Compute", T("异步计算", "Async compute"), _config.FrameGenAsyncCompute);
+        Row(ProviderRow, T("超分版本", "Upscaler"));
         Provider(165, "FSR 3", FsrProviderMode.Fsr3);
         Provider(265, "FSR 4", FsrProviderMode.Fsr4Experimental);
-        Row(188, T("画质模式", "Quality mode"));
+        Row(QualityRow, T("画质模式", "Quality mode"));
         Stepper(165, "Previous", "<", -1);
         Stepper(328, "Next", ">", 1);
-        var quality = Label(_panel, "", 196, 188, 132, 40, 14);
+        var quality = Label(_panel, "", 196, QualityRow, 132, RowHeight, 14);
         quality.color = Accent;
         _refresh += () => quality.text = ModeLabel();
-        Toggle(234, "Anti-Lag 2", "AMD Anti-Lag 2", _config.AntiLag2Enabled);
-        Toggle(280, "Game FPS limit", T("游戏帧率限制", "Game FPS cap"), _config.GameFrameRateLimit);
-        Toggle(326, "FPS", T("帧率显示", "FPS overlay"), _config.OverlayEnabled);
-        _notice = Label(_panel, "", 10, 370, 354, 34, 14);
+        Toggle(QualityRow + RowStep, "Anti-Lag 2", "AMD Anti-Lag 2", _config.AntiLag2Enabled);
+        Toggle(QualityRow + 2 * RowStep, "Game FPS limit", T("游戏帧率限制", "Game FPS cap"), _config.GameFrameRateLimit);
+        Toggle(QualityRow + 3 * RowStep, "FPS", T("帧率显示", "FPS overlay"), _config.OverlayEnabled);
+        _notice = Label(_panel, "", 10, PanelHeight - 6, 354, NoticeHeight, 14);
         _notice.color = Accent;
         _notice.resizeTextForBestFit = true;
         _notice.resizeTextMinSize = 11;
@@ -174,14 +184,14 @@ internal sealed class SomniumQuickMenu : IDisposable
 
     private void Row(int y, string caption)
     {
-        Paint(Rect(_panel, caption, 10, y, 354, 40), new Color(1, .75f, .52f, .06f));
-        Label(_panel, caption, 20, y, 145, 40, 15, false);
+        Paint(Rect(_panel, caption, 10, y, 354, RowHeight), new Color(1, .75f, .52f, .06f));
+        Label(_panel, caption, 20, y, 145, RowHeight, 15, false);
     }
 
     private void Toggle(int y, string name, string caption, ConfigEntry<bool> setting)
     {
         Row(y, caption);
-        var button = ButtonAt(_panel, name, 265, y + 4, 95, 32, () => setting.Value = !setting.Value);
+        var button = ButtonAt(_panel, name, 265, y + ButtonInset, 95, 32, () => setting.Value = !setting.Value);
         var value = Label(button.transform, "", 0, 0, 95, 32, 15);
         _refresh += () =>
         {
@@ -192,7 +202,7 @@ internal sealed class SomniumQuickMenu : IDisposable
 
     private void Provider(int x, string title, FsrProviderMode mode)
     {
-        var button = ButtonAt(_panel, title, x, 146, 95, 32, () => _config.FsrProvider.Value = mode);
+        var button = ButtonAt(_panel, title, x, ProviderRow + ButtonInset, 95, 32, () => _config.FsrProvider.Value = mode);
         var label = Label(button.transform, title, 0, 0, 95, 32, 15);
         _refresh += () => Style(button, label, _config.FsrProvider.Value == mode);
     }
@@ -213,7 +223,7 @@ internal sealed class SomniumQuickMenu : IDisposable
 
     private void Stepper(int x, string name, string symbol, int direction)
     {
-        var button = ButtonAt(_panel, name, x, 192, 32, 32, () =>
+        var button = ButtonAt(_panel, name, x, QualityRow + ButtonInset, 32, 32, () =>
         {
             int index = Array.IndexOf(Modes, CurrentMode);
             var next = Modes[(index + direction + Modes.Length) % Modes.Length];

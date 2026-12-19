@@ -999,11 +999,18 @@ void FsrFrameGenEngine::UpdateFramePacing(bool generating)
 
     static FfxApiSwapchainFramePacingTuning defaults{0.1f, 0.1f, false, 2, false};
     static FfxApiSwapchainFramePacingTuning serial{0.0f, 0.02f, false, 2, false};
+    static FfxApiSwapchainFramePacingTuning steadySerial{0.0f, 0.002f, false, 2, false};
     static FfxApiSwapchainFramePacingTuning async{0.007f, 0.0f, false, 2, false};
     ffxConfigureDescFrameGenerationSwapChainKeyValueDX12 tuning{};
     tuning.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_KEYVALUE_DX12;
     tuning.key = FFX_API_CONFIGURE_FG_SWAPCHAIN_KEY_FRAMEPACINGTUNING;
-    tuning.ptr = mode == FramePacing::Default ? &defaults : (mode == FramePacing::Async ? &async : &serial);
+    switch (mode)
+    {
+    case FramePacing::Default:      tuning.ptr = &defaults; break;
+    case FramePacing::Serial:       tuning.ptr = &serial; break;
+    case FramePacing::SteadySerial: tuning.ptr = &steadySerial; break;
+    case FramePacing::Async:        tuning.ptr = &async; break;
+    }
     const auto rc = ffx_->configure(&fgSwapChainContext_, &tuning.header);
     if (rc != FFX_API_RETURN_OK)
     {
@@ -1011,9 +1018,11 @@ void FsrFrameGenEngine::UpdateFramePacing(bool generating)
         radeonPacing_ = false;
         return;
     }
+    if (mode == FramePacing::Default || mode == FramePacing::Async ||
+        activePacing_ == FramePacing::Default || activePacing_ == FramePacing::Async)
+        LogInfo("Radeon frame pacing: %s.", mode == FramePacing::Default ? "default" :
+            (mode == FramePacing::Async ? "high FPS async" : "high FPS serial"));
     activePacing_ = mode;
-    LogInfo("Radeon frame pacing: %s.", mode == FramePacing::Default ? "default" :
-        (mode == FramePacing::Async ? "high FPS async" : "high FPS serial"));
 }
 
 void FsrFrameGenEngine::ConfigureForPresent(
