@@ -13,6 +13,7 @@ $nativeDir = 'artifacts/native/Release'
 $files = [ordered]@{
     'manifest.json' = 'thunderstore/manifest.json'
     'CHANGELOG.md' = 'CHANGELOG.md'
+    'LICENSE.txt' = 'LICENSE'
     'icon.png' = 'thunderstore/icon.png'
     'THIRD_PARTY_NOTICES.md' = 'THIRD_PARTY_NOTICES.md'
     'plugins/Somnium.dll' = 'src/Somnium.Plugin/bin/Release/netstandard2.1/Somnium.dll'
@@ -34,7 +35,9 @@ foreach ($match in [regex]::Matches($readme, 'src="(assets/readme/[^"]+)"')) {
     if (!(Test-Path -LiteralPath "$root\$asset" -PathType Leaf)) { throw "Missing demo $asset" }
 }
 $readme = $readme.Replace('src="assets/', 'src="' + $raw + 'assets/').Replace('href="docs/', 'href="' + $repo + "/blob/$Ref/docs/")
-$readme = $readme.Replace('href="CHANGELOG.md"', 'href="' + $repo + "/blob/$Ref/CHANGELOG.md" + '"')
+foreach ($link in 'CHANGELOG.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
+    $readme = $readme.Replace('href="' + $link + '"', 'href="' + $repo + "/blob/$Ref/$link" + '"')
+}
 foreach ($path in $files.Values) {
     $item = Get-Item -LiteralPath "$root\$path"
     if ($item.Extension -eq '.dll' -and $item.Length -lt 1024) { throw "Incomplete $path" }

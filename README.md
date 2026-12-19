@@ -7,6 +7,7 @@
   <a href="https://store.steampowered.com/app/1966720/Lethal_Company/"><img alt="Lethal Company V81" src="https://img.shields.io/badge/游戏-V81-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
   <a href="https://github.com/BepInEx/BepInEx"><img alt="BepInEx 5" src="https://img.shields.io/badge/BepInEx-5-526D82?style=flat-square&amp;labelColor=24282C" height="22"></a>
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-526D82?style=flat-square&amp;labelColor=24282C" height="22">
+  <a href="LICENSE"><img alt="License GPL-3.0-only" src="https://img.shields.io/badge/License-GPL--3.0--only-526D82?style=flat-square&amp;labelColor=24282C" height="22"></a>
 </p>
 
 <p align="center">
@@ -59,6 +60,8 @@
 
 关闭帧生成后立即停止补帧，重启游戏恢复原生输出。从原生输出开启帧生成需重启游戏。
 
+Somnium 采用 <a href="LICENSE">GPL-3.0-only</a> 许可。<a href="THIRD_PARTY_NOTICES.md">第三方组件许可</a>
+
 </details>
 
 <details>
@@ -101,5 +104,7 @@ Press `Esc` and select the monitor icon in the top right to change quality, Fram
 **Game FPS cap** is off by default. Turn it on to use the game's FPS limit or VSync. The Anti-Lag 2 cap applies independently.
 
 Turning off Frame Generation stops interpolation immediately. Restart the game to restore native output or to enable Frame Generation from native output.
+
+Somnium is licensed under <a href="LICENSE">GPL-3.0-only</a>. <a href="THIRD_PARTY_NOTICES.md">Third-party licenses</a>
 
 </details>
