@@ -1,3 +1,5 @@
+<p align="center"><img src="thunderstore/icon.png" alt="Somnium" width="160" height="160"></p>
+
 <h1 align="center">Somnium</h1>
 
 <p align="center"><strong>为《致命公司》提供 FSR 3/4 超分辨率、原生抗锯齿、帧生成和 AMD Anti-Lag 2 低延迟。</strong></p>
