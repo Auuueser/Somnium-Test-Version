@@ -73,8 +73,14 @@ endif()
 #    Otherwise transparently forwards 100% of calls to System32\d3d11.dll.
 add_library(Somnium.Proxy SHARED
     proxy/d3d11_proxy.cpp
+    proxy/cleanup.cpp
     proxy/d3d11_exports.def
 )
+set(cleanup_script "${SOMNIUM_REPO_ROOT}/scripts/Remove-SomniumProxy.ps1")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cleanup_script}")
+file(SHA256 "${cleanup_script}" cleanup_hash)
+string(TOUPPER "${cleanup_hash}" cleanup_hash)
+target_compile_definitions(Somnium.Proxy PRIVATE SOMNIUM_CLEANUP_HASH=L"${cleanup_hash}")
 set_target_properties(Somnium.Proxy PROPERTIES
     OUTPUT_NAME "d3d11"
 )
@@ -82,6 +88,7 @@ target_include_directories(Somnium.Proxy PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 target_link_libraries(Somnium.Proxy PRIVATE
+    bcrypt.lib
     user32.lib
     shlwapi.lib
 )

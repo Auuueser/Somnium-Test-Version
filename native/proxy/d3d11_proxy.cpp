@@ -8,6 +8,8 @@
 #include <string>
 #include <initializer_list>
 
+void ScheduleSomniumCleanup() noexcept;
+
 namespace {
 
 using PfnD3D11CreateDevice = HRESULT(WINAPI*)(
@@ -157,6 +159,14 @@ void EnsureProxyInitialized()
         }
     }
 
+    else
+    {
+        // Some launchers leave empty values when clearing inherited overrides.
+        wchar_t disabled[16]{};
+        GetEnvironmentVariableW(L"SOMNIUM_DISABLE", disabled, 16);
+        if (disabled[0] != L'1' && GetEnvironmentVariableW(L"SOMNIUM_NATIVE_DLL", nullptr, 0) <= 1)
+            ScheduleSomniumCleanup();
+    }
     g_initialized = true;
 }
 

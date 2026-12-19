@@ -146,7 +146,8 @@ internal sealed class NativeBridge : IDisposable
                 return;
             }
             if (!ProxyInstaller.Requested(enabled, generation, StatusFlags)) return;
-            Setup = ProxyInstaller.Install(executable, bundled, plugin);
+            using var cleanup = assembly.GetManifestResourceStream("Somnium.Uninstall.ps1");
+            Setup = ProxyInstaller.Install(executable, bundled, plugin, cleanup);
             if (Setup == ProxySetup.Installed)
                 _logger.LogInfo("Installed the bundled Somnium d3d11.dll beside Lethal Company.exe. Restart the game once.");
             else

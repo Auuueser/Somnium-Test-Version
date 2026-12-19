@@ -19,7 +19,8 @@ public sealed class ProxyInstallerTests : IDisposable
     private ProxySetup Install()
     {
         using var source = new MemoryStream(_payload);
-        return ProxyInstaller.Install(Exe, source, Plugin);
+        using var cleanup = new MemoryStream(new byte[] { 10, 20 });
+        return ProxyInstaller.Install(Exe, source, Plugin, cleanup);
     }
 
     [Fact]
@@ -27,9 +28,22 @@ public sealed class ProxyInstallerTests : IDisposable
     {
         Assert.Equal(ProxySetup.Installed, Install());
         Assert.Equal(_payload, File.ReadAllBytes(Target));
+        Assert.Equal(new byte[] { 10, 20 }, File.ReadAllBytes(Path.Combine(_root.FullName, "Somnium.Uninstall.ps1")));
         File.SetLastWriteTimeUtc(Target, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
         Assert.Equal(ProxySetup.AlreadyPresent, Install());
         Assert.Equal(2020, File.GetLastWriteTimeUtc(Target).Year);
+        Assert.Empty(_root.GetFiles("*.tmp"));
+    }
+
+    [Fact]
+    public void NeverOverwriteAnExistingCleanupFile()
+    {
+        string helper = Path.Combine(_root.FullName, "Somnium.Uninstall.ps1");
+        File.WriteAllText(helper, "foreign");
+        Assert.Throws<IOException>(() => Install());
+        Assert.Equal("foreign", File.ReadAllText(helper));
+        Assert.False(File.Exists(Target));
+        Assert.False(File.Exists(Record));
         Assert.Empty(_root.GetFiles("*.tmp"));
     }
 
@@ -120,11 +134,12 @@ public sealed class ProxyInstallerTests : IDisposable
     [Fact]
     public void InvalidPackageOrHostWritesNothing()
     {
-        Assert.Equal(ProxySetup.Failed, ProxyInstaller.Install(Exe, null, Plugin));
         using var source = new MemoryStream(_payload);
+        Assert.Equal(ProxySetup.Failed, ProxyInstaller.Install(Exe, null, Plugin, source));
+        Assert.Equal(ProxySetup.Failed, ProxyInstaller.Install(Exe, source, Plugin, null));
         string other = Path.Combine(_root.FullName, "Other.exe");
         File.WriteAllText(other, "other");
-        Assert.Equal(ProxySetup.Failed, ProxyInstaller.Install(other, source, Plugin));
+        Assert.Equal(ProxySetup.Failed, ProxyInstaller.Install(other, source, Plugin, source));
         File.Delete(Exe);
         Assert.Equal(ProxySetup.Failed, Install());
         Assert.False(File.Exists(Target));

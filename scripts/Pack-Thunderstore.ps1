@@ -57,6 +57,15 @@ try {
         throw 'Embedded d3d11.dll is stale. Rebuild Somnium.Plugin after Build-Native.'
     }
 } finally { $bundled.Dispose() }
+$cleanup = $plugin.GetManifestResourceStream('Somnium.Uninstall.ps1')
+if (!$cleanup) { throw 'Missing embedded cleanup script.' }
+try {
+    $hash = (Get-FileHash -LiteralPath "$root/scripts/Remove-SomniumProxy.ps1").Hash
+    if ((Get-FileHash -InputStream $cleanup).Hash -ne $hash -or
+        ![Text.Encoding]::Unicode.GetString([IO.File]::ReadAllBytes((Join-Path $root $files['plugins/proxy/d3d11.dll']))).Contains($hash)) {
+        throw 'Cleanup script mismatch. Rebuild native and managed components.'
+    }
+} finally { $cleanup.Dispose() }
 $runtime = $plugin.GetManifestResourceStream('Somnium.runtime')
 if (!$runtime) { throw 'Missing embedded native checksums. Rebuild Somnium.Plugin.' }
 $reader = [IO.StreamReader]::new($runtime)

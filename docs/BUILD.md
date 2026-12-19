@@ -21,14 +21,19 @@ dotnet test tests\Somnium.Core.Tests\Somnium.Core.Tests.csproj -c Release
 .\artifacts\native\Release\Somnium.NativeSmoke.exe
 .\scripts\Pack-Thunderstore.ps1
 .\tests\ProxyIsolation.Tests.ps1
+.\tests\AutoCleanup.Tests.ps1
 ```
 
 <a id="cleanup"></a>
 ## 更新与卸载 / Update or uninstall
 
-只有移除所有配置中的 Somnium，或需要更换共享组件时才清理。退出游戏并从各配置卸载 Somnium，将 [Remove-SomniumProxy.ps1](../scripts/Remove-SomniumProxy.ps1) 保存到 `Lethal Company.exe` 旁，在该目录使用 PowerShell 运行下方命令。更新时再用管理器安装新版，按提示启动并重启游戏。
+卸载所有已登记配置中的 Somnium 后，启动并退出游戏一次。自动安装的组件会在退出约 5 秒后清理。只要还有模组目录，组件就会保留。无需常驻程序。
 
-For full removal or component replacement, close the game and uninstall Somnium from all profiles. Save [Remove-SomniumProxy.ps1](../scripts/Remove-SomniumProxy.ps1) beside `Lethal Company.exe` and run this command in PowerShell from the game folder. To update, reinstall the latest mod through the manager and restart the game when prompted.
+After uninstalling Somnium from all registered profiles, launch and exit the game once. Cleanup runs about five seconds after exit and skips profiles that still have a mod folder. No persistent background process is required.
+
+自动安装时会在游戏目录写入 `Somnium.Uninstall.ps1` 和安装记录。确认卸载后，Windows PowerShell 会等游戏退出，复查文件，再一并移除组件、脚本和记录。若系统禁止运行脚本、需要立即清理或更换旧组件，先关闭游戏并卸载各配置中的模组。可在允许执行脚本时将 [Remove-SomniumProxy.ps1](../scripts/Remove-SomniumProxy.ps1) 保存到游戏目录并运行下方命令。
+
+Automatic installation adds `Somnium.Uninstall.ps1` and a receipt to the game directory. Windows PowerShell waits for the game to exit, checks the files again, then removes the component, script and receipt. If scripts are blocked, cleanup may be skipped. For immediate cleanup or component replacement, close the game, uninstall the mod from every profile and run [Remove-SomniumProxy.ps1](../scripts/Remove-SomniumProxy.ps1) from the game directory where script execution is allowed.
 
 ```powershell
 .\Remove-SomniumProxy.ps1

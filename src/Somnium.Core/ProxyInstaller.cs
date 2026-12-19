@@ -27,7 +27,7 @@ public static class ProxyInstaller
         ((SomniumStatusFlags)status.StatusFlags & SomniumStatusFlags.FfxLoaderLoaded) != 0;
 
     private const string RecordName = "Somnium.d3d11.install";
-    private const string Header = "Somnium proxy v1";
+    private const string Header = "Somnium proxy v2 ";
     private static string Digest(Stream data)
     {
         using var hash = SHA256.Create();
@@ -68,7 +68,9 @@ public static class ProxyInstaller
         if (File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
         {
             string[] lines = File.ReadAllLines(path);
-            if (lines.Length >= 4 && lines[0] == Header && lines[1] == digest &&
+            if (lines.Length >= 4 && (lines[0] == "Somnium proxy v1" ||
+                lines[0].StartsWith(Header, StringComparison.Ordinal) && lines[0].Length == Header.Length + 64) &&
+                lines[1] == digest &&
                 string.Equals(lines[2], target, StringComparison.OrdinalIgnoreCase) &&
                 !Array.Exists(lines, entry => entry.Equals(plugin, StringComparison.OrdinalIgnoreCase)))
                 File.AppendAllText(path, plugin + Environment.NewLine, new UTF8Encoding(false));
@@ -78,9 +80,10 @@ public static class ProxyInstaller
 
     // The caller supplies the resource embedded at build time, never a DLL
     // discovered in another mod, the current directory or a download.
-    public static ProxySetup Install(string executable, Stream? bundled, string plugin)
+    public static ProxySetup Install(string executable, Stream? bundled, string plugin, Stream? cleanup)
     {
-        if (bundled == null || bundled.Length == 0 || !Path.IsPathFullyQualified(executable) ||
+        if (bundled == null || bundled.Length == 0 || cleanup == null || cleanup.Length == 0 ||
+            !Path.IsPathFullyQualified(executable) ||
             !string.Equals(Path.GetFileName(executable), "Lethal Company.exe", StringComparison.OrdinalIgnoreCase) ||
             !File.Exists(executable) || !Path.IsPathFullyQualified(plugin) ||
             !string.Equals(Path.GetFileName(plugin), "Somnium.dll", StringComparison.OrdinalIgnoreCase))
@@ -89,6 +92,7 @@ public static class ProxyInstaller
         string root = Path.GetDirectoryName(executable)!;
         string target = Path.Combine(root, "d3d11.dll");
         string record = Path.Combine(root, RecordName);
+        string helper = Path.Combine(root, "Somnium.Uninstall.ps1");
         if (File.Exists(target) || Directory.Exists(target))
             return Inspect(target, bundled);
 
@@ -97,6 +101,7 @@ public static class ProxyInstaller
         string stage = Path.Combine(root, $".somnium-{Guid.NewGuid():N}.tmp");
         bool created = false;
         bool recordCreated = false;
+        bool helperCreated = false;
         try
         {
             using (var output = new FileStream(stage, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -111,12 +116,21 @@ public static class ProxyInstaller
             {
                 recordCreated = true;
                 using var writer = new StreamWriter(stream, new UTF8Encoding(false));
-                writer.WriteLine(Header);
+                writer.WriteLine(Header + Digest(cleanup));
+                cleanup.Position = 0;
                 writer.WriteLine(Digest(bundled));
                 writer.WriteLine(target);
                 writer.WriteLine(plugin);
             }
+            using (var stream = new FileStream(helper, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                helperCreated = true;
+                cleanup.CopyTo(stream);
+                stream.Flush(true);
+                if (stream.Length != cleanup.Length) return ProxySetup.Failed;
+            }
             File.Move(stage, target);
+            helperCreated = false;
             created = false;
             recordCreated = false;
             return ProxySetup.Installed;
@@ -127,6 +141,7 @@ public static class ProxyInstaller
         }
         finally
         {
+            if (helperCreated) File.Delete(helper);
             if (recordCreated) File.Delete(record);
             if (created) File.Delete(stage);
         }
