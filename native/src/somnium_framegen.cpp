@@ -1011,6 +1011,7 @@ ffxReturnCode_t FsrFrameGenEngine::FrameGenDispatchCallback(ffxDispatchDescFrame
 void FsrFrameGenEngine::UpdateFramePacing(bool generating)
 {
     if (!radeonPacing_ || !fgSwapChainContext_ || !ffx_ || !ffx_->configure) return;
+    const bool wasRecovering = pacingWindow_.Recovering();
     auto mode = pacingWindow_.Observe(generating, frameRequestedAsync_, frameDeltaMs_);
     if (mode == activePacing_) return;
 
@@ -1037,8 +1038,11 @@ void FsrFrameGenEngine::UpdateFramePacing(bool generating)
         radeonPacing_ = false;
         return;
     }
-    if (mode == FramePacing::Default || mode == FramePacing::Async ||
-        activePacing_ == FramePacing::Default || activePacing_ == FramePacing::Async)
+    // LogInfo flushes synchronously. Keep transient hitch recovery off the
+    // presentation path's disk I/O; configuration errors are still reported.
+    if (!wasRecovering && !pacingWindow_.Recovering() &&
+        (mode == FramePacing::Default || mode == FramePacing::Async ||
+         activePacing_ == FramePacing::Default || activePacing_ == FramePacing::Async))
         LogInfo("Radeon frame pacing: %s.", mode == FramePacing::Default ? "default" :
             (mode == FramePacing::Async ? "high FPS async" : "high FPS serial"));
     activePacing_ = mode;

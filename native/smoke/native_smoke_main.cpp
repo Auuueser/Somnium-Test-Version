@@ -401,10 +401,34 @@ static bool TestFramePacing()
     if (sample(6, false, 163) != FramePacing::SteadySerial ||
         sample(10, false, 1) != FramePacing::SteadySerial ||
         sample(20, false, 1) != FramePacing::Default ||
-        sample(6, false, 31) != FramePacing::Default ||
-        sample(6, false, 1) != FramePacing::Serial ||
+        !window.Recovering() || sample(6, false, 7) != FramePacing::Default ||
+        sample(6, false, 1) != FramePacing::SteadySerial || window.Recovering() ||
         sample(6, true) != FramePacing::Async ||
         sample(20, true, 1) != FramePacing::Async)
+        return false;
+    // One long frame can be hidden by seven faster ones. Do not resume early
+    // in that case, and drop the old reference after a sustained slowdown.
+    window = {};
+    if (sample(6, false, 163) != FramePacing::SteadySerial ||
+        sample(14, false, 1) != FramePacing::Default ||
+        sample(5, false, 7) != FramePacing::Default ||
+        sample(9, false, 1) != FramePacing::Default || !window.Recovering() ||
+        sample(8, false, 23) != FramePacing::Default ||
+        sample(8, false, 1) != FramePacing::Default || window.Recovering() ||
+        sample(6, false, 32) != FramePacing::Serial ||
+        sample(15, false, 1) != FramePacing::Default ||
+        // Samples from the previous timeout must not delay this recovery.
+        sample(6, false, 8) != FramePacing::Serial || window.Recovering() ||
+        sample(15, false, 1) != FramePacing::Default ||
+        sample(6, true, 32) != FramePacing::Async || window.Recovering())
+        return false;
+    window = {};
+    if (sample(6, false, 32) != FramePacing::Serial ||
+        sample(13, false, 1) != FramePacing::Default ||
+        sample(8, false, 8) != FramePacing::Default ||
+        sample(6, false, 8) != FramePacing::Serial ||
+        sample(14, false, 1) != FramePacing::Default ||
+        window.Observe(false, false, 6) != FramePacing::Default || window.Recovering())
         return false;
     window = {};
     // Each step is too small to cross a threshold that drifts with the frame time.

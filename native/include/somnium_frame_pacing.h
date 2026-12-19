@@ -11,21 +11,56 @@ enum class FramePacing { Default, Serial, SteadySerial, Async };
 class FramePacingWindow
 {
 public:
+    bool Recovering() const { return recoveryTargetMs_ > 0; }
+
     FramePacing Observe(bool generating, bool asyncCompute, float deltaMs)
     {
-        // In serial mode a delayed present can leave the SDK averaging a slower
-        // cadence. Its normal wakeup margin lets the next 32 real frames catch
-        // up. Don't feed the outlier into the high-rate timing reference.
-        const bool hitch = mode_ == FramePacing::Serial && !asyncCompute &&
-            deltaMs >= 12.0f && deltaMs >= 2.0f * recentMeanMs_;
-        if (!generating || !(deltaMs > 0 && deltaMs < 50) || hitch)
+        if (!generating || !(deltaMs > 0 && deltaMs < 50))
         {
             *this = {};
             return mode_;
         }
-        elapsedMs_ += deltaMs;
-        if (++frames_ == 32)
+        // The SDK needs its normal wakeup margin to catch up after a hitch.
+        // Don't let one late frame erase the steady-state timing reference.
+        if (mode_ == FramePacing::Serial && !asyncCompute &&
+            deltaMs >= 12.0f && deltaMs >= 2.0f * recentMeanMs_)
         {
+            recoveryTargetMs_ = recentMeanMs_;
+            mode_ = FramePacing::Default;
+            frames_ = serial_.frames = 0;
+            elapsedMs_ = serial_.elapsed = 0;
+            return mode_;
+        }
+        if (Recovering() && asyncCompute) *this = {};
+        elapsedMs_ += deltaMs;
+        ++frames_;
+        if (Recovering() && frames_ <= 24)
+        {
+            // Check eight actual game frames at a time. A fast average alone
+            // can hide alternating short and long frames.
+            recoverySumMs_ += deltaMs;
+            if (deltaMs > recoveryPeakMs_) recoveryPeakMs_ = deltaMs;
+            if (frames_ % 8 != 0) return FramePacing::Default;
+            const float mean = recoverySumMs_ / 8;
+            const bool settled = mean < 7.0f && mean <= recoveryTargetMs_ * 1.04f &&
+                recoveryPeakMs_ <= recoveryTargetMs_ * 1.25f;
+            recoverySumMs_ = recoveryPeakMs_ = 0;
+            if (!settled) return FramePacing::Default;
+            recoveryTargetMs_ = 0;
+            recentMeanMs_ = mean;
+            mode_ = FramePacing::Serial;
+            frames_ = 0;
+            elapsedMs_ = 0;
+            return serial_.steady ? FramePacing::SteadySerial : mode_;
+        }
+        if (frames_ == 32)
+        {
+            if (Recovering())
+            {
+                // A lasting load change needs a fresh baseline.
+                recoveryTargetMs_ = 0;
+                serial_ = {};
+            }
             const float thresholdMs = mode_ == FramePacing::Default ? 7.0f : 9.0f;
             recentMeanMs_ = elapsedMs_ / frames_;
             mode_ = elapsedMs_ < frames_ * thresholdMs
@@ -81,6 +116,7 @@ private:
     FramePacing mode_ = FramePacing::Default;
     float elapsedMs_ = 0;
     float recentMeanMs_ = 0;
+    float recoveryTargetMs_ = 0, recoverySumMs_ = 0, recoveryPeakMs_ = 0;
     uint32_t frames_ = 0;
 };
 
