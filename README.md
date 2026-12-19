@@ -2,8 +2,6 @@
 
 <h1 align="center">Somnium</h1>
 
-<p align="center"><strong>为《致命公司》提供 FSR 3/4 超分辨率、原生抗锯齿、帧生成和 AMD Anti-Lag 2 低延迟。</strong></p>
-
 <p align="center">
   <a href="https://github.com/Auuueser/Somnium/releases/tag/v1.0.0"><img alt="版本 1.0.0" src="https://img.shields.io/badge/版本-1.0.0-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
   <a href="https://store.steampowered.com/app/1966720/Lethal_Company/"><img alt="Lethal Company V81" src="https://img.shields.io/badge/游戏-V81-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
@@ -19,7 +17,10 @@
   <a href="https://github.com/Auuueser/Somnium/issues"><img alt="反馈 Issues" src="https://img.shields.io/badge/反馈-Issues-C84C2F?style=flat-square&amp;labelColor=24282C" height="22"></a>
 </p>
 
-<p align="center"><strong>Lethal Company with FSR 3/4 upscaling, frame generation and AMD Anti-Lag 2 for lower latency.</strong></p>
+<p align="center">
+  <strong>为《致命公司》提供 FSR 3/4 超分辨率、原生抗锯齿、帧生成和 AMD Anti-Lag 2 低延迟。</strong><br>
+  <strong>Lethal Company with FSR 3/4 upscaling, frame generation and AMD Anti-Lag 2 for lower latency.</strong>
+</p>
 
 <details>
 <summary><strong>中文</strong></summary>
