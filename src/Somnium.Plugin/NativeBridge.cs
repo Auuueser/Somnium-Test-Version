@@ -31,6 +31,7 @@ internal sealed class NativeBridge : IDisposable
     private bool _hadNameplateRects;
 
     public bool IsNativeLoaded => _nativeAvailable;
+    public ProxySetup Setup { get; private set; }
     public SomniumStatusFlags StatusFlags { get; private set; }
     public bool IsD3D11On12Active => _isD3D11On12Active;
     public IntPtr RenderEventFunc => _renderEventFunc;
@@ -107,6 +108,30 @@ internal sealed class NativeBridge : IDisposable
         {
             _logger.LogError($"Somnium.Native cannot report render health: {ex.Message}");
             return -1;
+        }
+    }
+
+    public void EnsureFrameGenerationComponent(bool enabled, bool generation)
+    {
+        if (Setup != ProxySetup.None || !ProxyInstaller.Needed(enabled, generation, StatusFlags) ||
+            !Environment.Is64BitProcess || !RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
+            Environment.GetEnvironmentVariable("SOMNIUM_DISABLE") == "1" ||
+            Environment.GetEnvironmentVariable("SOMNIUM_DISABLE_SWAPCHAIN_PROXY") == "1")
+            return;
+
+        try
+        {
+            using var bundled = typeof(SomniumPlugin).Assembly.GetManifestResourceStream("Somnium.Proxy.d3d11.dll");
+            Setup = ProxyInstaller.Install(BepInEx.Paths.ExecutablePath, bundled);
+            if (Setup == ProxySetup.Installed)
+                _logger.LogInfo("Installed the bundled Somnium d3d11.dll beside Lethal Company.exe. Restart the game once.");
+            else
+                _logger.LogWarning($"Somnium frame generation setup: {Setup}. No existing d3d11.dll was replaced.");
+        }
+        catch (Exception ex)
+        {
+            Setup = ProxySetup.Failed;
+            _logger.LogWarning($"Could not install the frame generation component: {ex.Message}");
         }
     }
 

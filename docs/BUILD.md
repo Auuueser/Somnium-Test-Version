@@ -23,6 +23,10 @@ dotnet test tests\Somnium.Core.Tests\Somnium.Core.Tests.csproj -c Release
 
 ## 本地测试 / Local testing
 
+先构建原生组件，再构建托管插件。打包时会核对内嵌的 `d3d11.dll`。省略 `-InstallProxy` 即可测试首次启动自动安装，脚本卸载命令仅适用于脚本安装的文件。
+
+Build native components before the managed plugin. Packaging checks the embedded `d3d11.dll`. Omit `-InstallProxy` to test automatic installation on first launch. The uninstall command applies only to files installed by the script.
+
 退出游戏。脚本将插件复制到指定配置，并把帧生成所需的 `d3d11.dll` 放在游戏根目录。
 
 Close the game. The script copies the plugin to the selected profile and installs the frame generation proxy beside the game executable.

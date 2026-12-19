@@ -48,8 +48,8 @@ internal sealed class SomniumOverlay
                 _renderFps = (Time.frameCount - _lastSampleFrame) / (now - _lastSampleTime);
             _lastSampleFrame = Time.frameCount;
             _lastSampleTime = now;
-            if (_native.TryGetRuntimeStatus(out _cachedStatus))
-                _popup.Observe(_cachedStatus);
+            if (_native.TryGetRuntimeStatus(out _cachedStatus) || _native.Setup != ProxySetup.None)
+                _popup.Observe(_cachedStatus, _native.Setup);
             if (_config.OverlayEnabled.Value)
             {
                 _cachedOverlayText = BuildOverlayText();

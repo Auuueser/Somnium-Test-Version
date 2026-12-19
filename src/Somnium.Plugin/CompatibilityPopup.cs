@@ -23,7 +23,7 @@ internal sealed class CompatibilityPopup : IDisposable
 
     private bool Visible => _notice.Visible != CompatibilityIssue.None;
 
-    public void Observe(in SomniumRuntimeStatus status)
+    public void Observe(in SomniumRuntimeStatus status, ProxySetup setup)
     {
         var network = GameNetworkManager.Instance;
         var player = network != null ? network.localPlayerController : null;
@@ -33,7 +33,7 @@ internal sealed class CompatibilityPopup : IDisposable
         var previous = _notice.Visible;
         _notice.Observe(_config.Enabled.Value, playing,
             _config.SuperResolutionEnabled.Value && _config.QualityMode.Value != UpscaleQualityMode.Off,
-            _config.FsrProvider.Value, _config.FrameGenerationEnabled.Value, status);
+            _config.FsrProvider.Value, _config.FrameGenerationEnabled.Value, status, setup);
         if (previous == _notice.Visible) return;
         if (Visible)
         {
@@ -99,9 +99,11 @@ internal sealed class CompatibilityPopup : IDisposable
             RectFill(0, 0, 520, 196, new Color32(22, 23, 26, 251));
             RectFill(0, 0, 520, 4, Accent);
             Label(26, 16, 300, 24, "S O M N I U M", 14, Accent, true);
-            GUI.DrawTexture(new Rect(26, 56, 34, 30), _warning);
-            Label(74, 44, 424, 48, _title, 23, Color.white, true);
-            Label(74, 89, 424, 38, _detail, 17, new Color32(220, 222, 226, 255));
+            bool installed = _notice.Visible == CompatibilityIssue.Installed;
+            if (!installed) GUI.DrawTexture(new Rect(26, 56, 34, 30), _warning);
+            float left = installed ? 26 : 74;
+            Label(left, 44, 498 - left, 48, _title, 23, Color.white, true);
+            Label(left, 89, 498 - left, 38, _detail, 17, new Color32(220, 222, 226, 255));
             RectFill(0, 139, 520, 57, new Color32(34, 36, 40, 255));
             Label(26, 150, 345, 34, _gpu, 15, new Color32(195, 199, 206, 255));
             RectFill(389, 154, 46, 26, new Color32(201, 204, 210, 255));

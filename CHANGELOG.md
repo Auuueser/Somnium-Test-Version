@@ -3,6 +3,7 @@
 **首次发布**
 
 - 支持 FSR 3/4 超分辨率、原生抗锯齿、FSR 3 帧生成和 AMD Anti-Lag 2。
+- 首次启用帧生成时自动安装组件，按提示重启游戏即可。
 - 按 `Esc`，点击右上角显示器图标即可调整画质和帧生成。
 - 启动时若模组或帧生成已关闭，游戏使用原生输出，避免补帧组件占用性能。
 - 减少 Radeon 显卡开启帧生成时的帧率损失。
@@ -17,6 +18,7 @@
 **Initial release**
 
 - FSR 3/4 upscaling, Native AA, FSR 3 Frame Generation and AMD Anti-Lag 2.
+- Frame Generation installs its component automatically on first use. Restart the game when prompted.
 - Press `Esc` and select the monitor icon in the top right to adjust quality and Frame Generation.
 - Somnium uses native output when the mod or Frame Generation is off at startup.
 - Reduced rendering overhead with Frame Generation on Radeon GPUs.

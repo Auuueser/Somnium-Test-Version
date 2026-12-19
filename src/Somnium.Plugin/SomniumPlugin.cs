@@ -32,13 +32,18 @@ public sealed class SomniumPlugin : BaseUnityPlugin
         LethalConfigBridge.TryRegister(s_config, Logger);
 
         s_native = new NativeBridge(Logger, pluginDir);
+        s_native.EnsureFrameGenerationComponent(s_config.Enabled.Value, s_config.FrameGenerationEnabled.Value);
         s_resController = new SomniumResolutionController(Logger);
         s_pipeline = new SomniumHdrpPipeline(Logger, s_native, s_resController);
         s_pipeline.Install(s_config.ToSnapshot());
 
         s_overlay = new SomniumOverlay(s_native, s_pipeline, s_config);
 
-        s_config.Changed += () => s_pipeline?.UpdateSettings(s_config.ToSnapshot());
+        s_config.Changed += () =>
+        {
+            s_native?.EnsureFrameGenerationComponent(s_config.Enabled.Value, s_config.FrameGenerationEnabled.Value);
+            s_pipeline?.UpdateSettings(s_config.ToSnapshot());
+        };
 
         var driverHost = new GameObject("Somnium_EarlyFrameDriver");
         DontDestroyOnLoad(driverHost);

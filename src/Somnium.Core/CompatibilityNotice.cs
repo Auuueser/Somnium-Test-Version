@@ -10,7 +10,11 @@ public enum CompatibilityIssue
     Upscaling = 2,
     Fsr4 = 4,
     Fsr3 = 8,
-    FrameGeneration = 16
+    FrameGeneration = 16,
+    Installed = 32,
+    ProxyConflict = 64,
+    InstallFailed = 128,
+    ProxyInactive = 256
 }
 
 public sealed class CompatibilityNotice
@@ -21,11 +25,21 @@ public sealed class CompatibilityNotice
     public CompatibilityIssue Visible { get; private set; }
 
     public void Observe(bool enabled, bool gameplay, bool upscale, FsrProviderMode requested,
-        bool frameGeneration, in SomniumRuntimeStatus status)
+        bool frameGeneration, in SomniumRuntimeStatus status, ProxySetup setup = ProxySetup.None)
     {
         var flags = (SomniumStatusFlags)status.StatusFlags;
         var issues = CompatibilityIssue.None;
-        if (enabled && gameplay && (upscale || frameGeneration))
+        if (setup != ProxySetup.None && ProxyInstaller.Needed(enabled, frameGeneration, flags))
+        {
+            issues = setup switch
+            {
+                ProxySetup.Installed => CompatibilityIssue.Installed,
+                ProxySetup.Conflict => CompatibilityIssue.ProxyConflict,
+                ProxySetup.AlreadyPresent => CompatibilityIssue.ProxyInactive,
+                _ => CompatibilityIssue.InstallFailed
+            };
+        }
+        else if (enabled && gameplay && (upscale || frameGeneration))
         {
             if ((flags & SomniumStatusFlags.FsrDeviceUnsupported) != 0)
                 issues = CompatibilityIssue.Device;
@@ -61,6 +75,22 @@ public sealed class CompatibilityNotice
 
     public (string Title, string Detail) Message(bool chinese, in SomniumRuntimeStatus status)
     {
+        if (Visible == CompatibilityIssue.Installed)
+            return chinese ? ("帧生成组件已安装", "请重启游戏一次，即可启用帧生成。") :
+                ("Frame generation installed", "Restart the game once to enable frame generation.");
+
+        if (Visible == CompatibilityIssue.ProxyConflict)
+            return chinese ? ("已保留原有 d3d11.dll", "游戏目录中已有同名文件。帧生成未启用。") :
+                ("Existing d3d11.dll kept", "File conflict. Frame generation is off.");
+
+        if (Visible == CompatibilityIssue.ProxyInactive)
+            return chinese ? ("帧生成组件未加载", "请检查当前配置中的 Somnium 安装目录。") :
+                ("Frame generation not loaded", "Check the Somnium folder in this profile.");
+
+        if (Visible == CompatibilityIssue.InstallFailed)
+            return chinese ? ("帧生成组件安装失败", "请检查模组文件和游戏目录的写入权限。") :
+                ("Frame generation setup failed", "Check mod files and game folder write access.");
+
         if (Visible == CompatibilityIssue.Device)
             return chinese ? ("当前显卡或驱动不支持 FSR", "已恢复游戏原有画面。") :
                 ("FSR is unavailable on this GPU or driver", "The game’s original rendering has been restored.");

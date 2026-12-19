@@ -13,6 +13,9 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="../../artifacts/native/$(Configuration)/d3d11.dll"
+                      Condition="Exists('../../artifacts/native/$(Configuration)/d3d11.dll')"
+                      LogicalName="Somnium.Proxy.d3d11.dll" />
     <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.3" PrivateAssets="all" />
   </ItemGroup>
 

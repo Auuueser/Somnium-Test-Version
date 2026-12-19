@@ -44,6 +44,17 @@ foreach ($path in $files.Values) {
     }
 }
 
+# A managed build made before Build-Native can have a missing or stale resource.
+$plugin = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes((Join-Path $root $files['plugins/Somnium.dll'])))
+$bundled = $plugin.GetManifestResourceStream('Somnium.Proxy.d3d11.dll')
+if (!$bundled) { throw 'Missing embedded d3d11.dll. Build native first, then rebuild Somnium.Plugin.' }
+try {
+    $expected = (Get-FileHash -LiteralPath (Join-Path $root $files['plugins/proxy/d3d11.dll'])).Hash
+    if ((Get-FileHash -InputStream $bundled).Hash -ne $expected) {
+        throw 'Embedded d3d11.dll is stale. Rebuild Somnium.Plugin after Build-Native.'
+    }
+} finally { $bundled.Dispose() }
+
 $out = New-Item -ItemType Directory -Force -Path "$root\artifacts\thunderstore"
 $zip = Join-Path $out.FullName "$($metadata.name)-$version.zip"
 $stage = "$zip.$([guid]::NewGuid()).tmp"
