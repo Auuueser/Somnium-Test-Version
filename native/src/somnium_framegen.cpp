@@ -299,9 +299,10 @@ bool FsrFrameGenEngine::DestroyFrameGenContext()
     return true;
 }
 
-bool FsrFrameGenEngine::OnBeforeResize()
+bool FsrFrameGenEngine::ResetSwapChain(bool release)
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (release && !fgSwapChainContext_) return true;
     if (!DestroyFrameGenContext()) return false;
     UpdateFramePacing(false);
     for (uint32_t i = 0; i < kFgRingSize; ++i)
@@ -317,20 +318,26 @@ bool FsrFrameGenEngine::OnBeforeResize()
     preparedFgFrameId_ = 0;
     wasEnabledLastPresent_ = false;
     pendingReset_.store(true, std::memory_order_release);
+    return !release || DestroySwapChainContext();
+}
+
+bool FsrFrameGenEngine::DestroySwapChainContext()
+{
+    if (fgSwapChainContext_)
+    {
+        if (!ffx_ || !ffx_->destroyContext ||
+            ffx_->destroyContext(&fgSwapChainContext_, nullptr) != FFX_API_RETURN_OK)
+            return false;
+        fgSwapChainContext_ = nullptr;
+    }
+    fgSwapChainRaw_ = nullptr;
     return true;
 }
 
 bool FsrFrameGenEngine::Shutdown()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!DestroyFrameGenContext()) return false;
-
-    if (fgSwapChainContext_ && ffx_ && ffx_->destroyContext)
-    {
-        ffx_->destroyContext(&fgSwapChainContext_, nullptr);
-        fgSwapChainContext_ = nullptr;
-    }
-    fgSwapChainRaw_ = nullptr;
+    if (!DestroyFrameGenContext() || !DestroySwapChainContext()) return false;
 
     for (uint32_t i = 0; i < kFgRingSize; ++i)
     {

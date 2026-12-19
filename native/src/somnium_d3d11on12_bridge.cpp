@@ -119,7 +119,8 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChain(
         HRESULT hr = rt.CreateProxiedSwapChainLegacy(self, pDesc, ppSwapChain);
         if (SUCCEEDED(hr))
             return hr;
-        LogWarn("Proxied legacy SwapChain creation failed (hr=0x%08X), falling back to DXGI.", static_cast<unsigned>(hr));
+        if (hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
+            LogWarn("Proxied legacy SwapChain creation failed (hr=0x%08X), falling back to DXGI.", static_cast<unsigned>(hr));
     }
     return g_origCreateSwapChain(self, pDevice, pDesc, ppSwapChain);
 }
@@ -141,7 +142,8 @@ HRESULT STDMETHODCALLTYPE HookedCreateSwapChainForHwnd(
         HRESULT hr = rt.CreateProxiedSwapChainForHwnd(self, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
         if (SUCCEEDED(hr))
             return hr;
-        LogWarn("Proxied SwapChainForHwnd creation failed (hr=0x%08X), falling back to DXGI.", static_cast<unsigned>(hr));
+        if (hr != HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS))
+            LogWarn("Proxied SwapChainForHwnd creation failed (hr=0x%08X), falling back to DXGI.", static_cast<unsigned>(hr));
     }
     return g_origCreateSwapChainForHwnd(self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain);
 }
@@ -725,6 +727,19 @@ HRESULT SomniumRuntime::CreateProxiedSwapChainForHwnd(
     if (RenderError() || !realFactory || !desc || !outSwapChain || !d3d12Queue_)
         return E_INVALIDARG;
 
+    // Both DXGI entry points share one FG engine. Additional swap chains
+    // must use the original DX11 call, even if they target the same HWND.
+    if (primarySwapChainClaimed_.exchange(true))
+    {
+        LogInfo("Secondary swap chain left on DX11, preserving the primary output.");
+        return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+    }
+    struct Claim
+    {
+        SomniumRuntime* runtime;
+        ~Claim() { if (runtime) runtime->ReleasePrimarySwapChain(); }
+    } claim{this};
+
     const bool allowTearing = !disableTearing_ && QueryAllowTearing(realFactory);
 
     DXGI_SWAP_CHAIN_DESC1 dx12Desc = *desc;
@@ -794,6 +809,7 @@ HRESULT SomniumRuntime::CreateProxiedSwapChainForHwnd(
         return hr;
     }
 
+    claim.runtime = nullptr; // The proxy owns the claim until its final Release.
     *outSwapChain = proxySc.Detach();
     return S_OK;
 }

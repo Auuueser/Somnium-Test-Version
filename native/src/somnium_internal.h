@@ -192,7 +192,8 @@ public:
         bool depthInfinite,
         bool mvJittered);
 
-    bool OnBeforeResize();
+    bool OnBeforeResize() { return ResetSwapChain(false); }
+    bool OnSwapChainRelease() { return ResetSwapChain(true); }
     bool Shutdown();
 
     // Update requested flags and ensure FG context BEFORE opening the shared submission command list.
@@ -269,6 +270,8 @@ private:
     bool EnsureCommandObjects();
     bool WaitForGpuIdle();
     bool DestroyFrameGenContext();
+    bool ResetSwapChain(bool release);
+    bool DestroySwapChainContext();
     void UpdateFramePacing(bool generating);
 
     bool radeonPacing_ = false;
@@ -408,6 +411,7 @@ public:
     int32_t SetNameplateRects(const uint32_t* rects4xN, uint32_t count);
 
     void NotifySwapChainMetrics(uint32_t w, uint32_t h, DXGI_FORMAT fmt, uint32_t buffers, bool allowTearing);
+    void ReleasePrimarySwapChain() { primarySwapChainClaimed_.store(false); }
     void RecordPresentFps();
     void Shutdown();
 
@@ -434,6 +438,7 @@ private:
     bool WaitSubmitGpuIdle();
 
     std::mutex initMutex_;
+    std::atomic<bool> primarySwapChainClaimed_{ false };
     bool initialized_ = false;
     bool proxyActive_ = false;
     bool useD3D11On12_ = false;

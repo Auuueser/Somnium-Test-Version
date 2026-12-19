@@ -82,7 +82,14 @@ public:
         ULONG c = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
         // Keep in-flight buffers alive on a stalled device rather than freeing them.
         if (c == 0 && WaitCopyGpu())
+        {
+            auto* runtime = runtime_;
+            // Detach callbacks while the underlying chain is still alive.
+            if (!runtime->FrameGen().OnSwapChainRelease())
+                return 0;
             delete this;
+            runtime->ReleasePrimarySwapChain();
+        }
         return c;
     }
 

@@ -696,6 +696,24 @@ int main(int argc, char** argv)
                 std::printf("[FAIL] Gap frame %d Present failed hr=0x%08X\n", i, static_cast<unsigned>(hr));
                 return 7;
             }
+            // A secondary DXGI request during a menu gap must not replace the
+            // active FG chain, even when DXGI rejects the additional request.
+            {
+                DXGI_SWAP_CHAIN_DESC1 extraDesc = scDesc;
+                extraDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                extraDesc.BufferCount = 1;
+                ComPtr<IDXGISwapChain1> extra;
+                HRESULT extraHr = factory2->CreateSwapChainForHwnd(
+                    dev11.Get(), hwnd, &extraDesc, nullptr, nullptr, &extra);
+                std::printf("  Secondary request on main HWND: hr=0x%08X\n", static_cast<unsigned>(extraHr));
+                SomniumRuntimeStatus status{};
+                if (Somnium_GetRuntimeStatus(&status) != 0 ||
+                    !(status.statusFlags & SOMNIUM_STATUS_FSR_FRAMEGEN_READY))
+                {
+                    std::puts("[FAIL] Secondary request disabled primary frame generation.");
+                    return 7;
+                }
+            }
             continue;
         }
 
@@ -1019,9 +1037,28 @@ int main(int argc, char** argv)
     }
 
     Somnium_SetFrameGenerationState(0, 0);
+    ctx11->ClearState();
+    ctx11->Flush();
     bbRtv.Reset();
     backBuffer.Reset();
     swapChain.Reset();
+    // A real replacement after the last Release must be allowed to own FG.
+    SomniumRuntimeStatus afterRelease{};
+    if (Somnium_GetRuntimeStatus(&afterRelease) != 0 ||
+        (afterRelease.statusFlags & SOMNIUM_STATUS_FSR_FRAMEGEN_READY))
+    {
+        std::puts("[FAIL] Released primary swap chain still owns frame generation.");
+        return 9;
+    }
+    hr = factory2->CreateSwapChainForHwnd(dev11.Get(), hwnd, &scDesc, nullptr, nullptr, &swapChain);
+    if (FAILED(hr) || !swapChain || Somnium_GetRuntimeStatus(&afterRelease) != 0 ||
+        !(afterRelease.statusFlags & SOMNIUM_STATUS_FSR_FRAMEGEN_READY))
+    {
+        std::printf("[FAIL] Primary swap chain recreation failed hr=0x%08X\n", static_cast<unsigned>(hr));
+        return 9;
+    }
+    swapChain.Reset();
+    std::puts("[PASS] Secondary output isolation and primary swap chain recreation.");
     DestroyWindow(hwnd);
     return passed ? 0 : 9;
 }
