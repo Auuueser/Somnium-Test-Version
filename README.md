@@ -1,20 +1,22 @@
+<p align="center"><img src="thunderstore/icon.png" alt="Somnium" width="160" height="160"></p>
+
 <h1 align="center">Somnium</h1>
 
 <p align="center"><strong>为《致命公司》提供 FSR 3/4 超分辨率、原生抗锯齿、帧生成和 AMD Anti-Lag 2 低延迟。</strong></p>
 
 <p align="center">
-  <img alt="版本 1.0.0" src="https://img.shields.io/badge/版本-1.0.0-E35B18?style=flat-square&amp;labelColor=24282C" height="22">
+  <a href="https://github.com/Auuueser/Somnium/releases/tag/v1.0.0"><img alt="版本 1.0.0" src="https://img.shields.io/badge/版本-1.0.0-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
   <a href="https://store.steampowered.com/app/1966720/Lethal_Company/"><img alt="Lethal Company V81" src="https://img.shields.io/badge/游戏-V81-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
   <a href="https://github.com/BepInEx/BepInEx"><img alt="BepInEx 5" src="https://img.shields.io/badge/BepInEx-5-526D82?style=flat-square&amp;labelColor=24282C" height="22"></a>
   <img alt="Windows x64" src="https://img.shields.io/badge/Windows-x64-526D82?style=flat-square&amp;labelColor=24282C" height="22">
-  <a href="LICENSE"><img alt="License GPL-3.0-only" src="https://img.shields.io/badge/License-GPL--3.0--only-526D82?style=flat-square&amp;labelColor=24282C" height="22"></a>
+  <a href="LICENSE"><img alt="License GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-526D82?style=flat-square&amp;labelColor=24282C" height="22"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Auuueser/Somnium-Test-Version"><img alt="源码 Source" src="https://img.shields.io/badge/源码-Source-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
+  <a href="https://github.com/Auuueser/Somnium"><img alt="源码 Source" src="https://img.shields.io/badge/源码-Source-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
   <a href="CHANGELOG.md"><img alt="更新日志 Changelog" src="https://img.shields.io/badge/更新日志-Changelog-E35B18?style=flat-square&amp;labelColor=24282C" height="22"></a>
   <a href="docs/BUILD.md"><img alt="构建 Build" src="https://img.shields.io/badge/构建-Build-526D82?style=flat-square&amp;labelColor=24282C" height="22"></a>
-  <a href="https://github.com/Auuueser/Somnium-Test-Version/issues"><img alt="反馈 Issues" src="https://img.shields.io/badge/反馈-Issues-C84C2F?style=flat-square&amp;labelColor=24282C" height="22"></a>
+  <a href="https://github.com/Auuueser/Somnium/issues"><img alt="反馈 Issues" src="https://img.shields.io/badge/反馈-Issues-C84C2F?style=flat-square&amp;labelColor=24282C" height="22"></a>
 </p>
 
 <p align="center"><strong>Lethal Company with FSR 3/4 upscaling, frame generation and AMD Anti-Lag 2 for lower latency.</strong></p>
@@ -50,7 +52,7 @@
 1. 用 r2modman 或 Thunderstore Mod Manager 安装 Somnium 并启动游戏。
 2. 首次启用帧生成时自动安装组件。看到安装成功提示后，**重启游戏一次**。
 
-自动修复缺失文件并更新已验证的旧组件，保留其他模组的 `d3d11.dll`。所有配置卸载后，下次启动并退出游戏时自动清理。[更新与卸载](https://github.com/Auuueser/Somnium-Test-Version/blob/main/docs/BUILD.md#cleanup)
+自动修复缺失文件并更新已验证的旧组件，保留其他模组的 `d3d11.dll`。所有配置卸载后，下次启动并退出游戏时自动清理。[更新与卸载](https://github.com/Auuueser/Somnium/blob/main/docs/BUILD.md#cleanup)
 
 `Esc` → 右上角显示器图标，快速切换画质、帧生成和 Anti-Lag 2。按 `F10` 查看帧率和实际版本。更多设置可用 [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/)。
 
@@ -95,7 +97,7 @@ AMD hardware guidelines. Tested on **RX 7900 XTX**. Requires DX12 support. FSR 3
 1. Install Somnium with r2modman or Thunderstore Mod Manager and launch the game.
 2. Frame Generation installs its component automatically on first use. **Restart the game once** when prompted.
 
-Somnium repairs missing files and updates verified older components. Other mods’ `d3d11.dll` files are preserved. After removing Somnium from all profiles, launch and exit the game once for cleanup. [Update or uninstall](https://github.com/Auuueser/Somnium-Test-Version/blob/main/docs/BUILD.md#cleanup)
+Somnium repairs missing files and updates verified older components. Other mods’ `d3d11.dll` files are preserved. After removing Somnium from all profiles, launch and exit the game once for cleanup. [Update or uninstall](https://github.com/Auuueser/Somnium/blob/main/docs/BUILD.md#cleanup)
 
 Press `Esc` and select the monitor icon in the top right to change quality, Frame Generation and Anti-Lag 2. Press `F10` for FPS and the active FSR version. [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/) offers more settings.
 
