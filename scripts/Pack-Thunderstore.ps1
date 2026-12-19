@@ -34,7 +34,6 @@ foreach ($match in [regex]::Matches($readme, 'src="(assets/readme/[^"]+)"')) {
     $asset = $match.Groups[1].Value
     if (!(Test-Path -LiteralPath "$root\$asset" -PathType Leaf)) { throw "Missing demo $asset" }
 }
-$readme = $readme.Replace('src="thunderstore/icon.png"', 'src="' + $raw + 'thunderstore/icon.png"')
 $readme = $readme.Replace('src="assets/', 'src="' + $raw + 'assets/').Replace('href="docs/', 'href="' + $repo + "/blob/$Ref/docs/")
 foreach ($link in 'CHANGELOG.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md') {
     $readme = $readme.Replace('href="' + $link + '"', 'href="' + $repo + "/blob/$Ref/$link" + '"')
