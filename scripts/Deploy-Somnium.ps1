@@ -65,6 +65,10 @@ if ($InstallProxy -or $UninstallProxy) {
             Write-Warning "Legacy record has no original backup. Only the verified Somnium proxy can be removed."
         }
     } elseif ($UninstallProxy) {
+        if (Test-Path -LiteralPath (Join-Path $GameDir 'Somnium.d3d11.install')) {
+            & "$PSScriptRoot\Remove-SomniumProxy.ps1" -GameDir $GameDir
+            return
+        }
         throw "No Somnium installation record. No files changed."
     } elseif (Test-Path -LiteralPath $ProxyTarget) {
         if (!$BackupExistingProxy) {

@@ -302,6 +302,9 @@ bool FsrFrameGenEngine::DestroyFrameGenContext()
 bool FsrFrameGenEngine::ResetSwapChain(bool release)
 {
     std::lock_guard<std::mutex> lock(mutex_);
+#ifdef SOMNIUM_TEST_SLOW_DRAIN
+    if (!release && IsActivelyGenerating()) Sleep(5000);
+#endif
     if (release && !fgSwapChainContext_) return true;
     if (!DestroyFrameGenContext()) return false;
     UpdateFramePacing(false);
@@ -336,7 +339,8 @@ bool FsrFrameGenEngine::DestroySwapChainContext()
 
 bool FsrFrameGenEngine::Shutdown()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
     if (!DestroyFrameGenContext() || !DestroySwapChainContext()) return false;
 
     for (uint32_t i = 0; i < kFgRingSize; ++i)
@@ -360,19 +364,19 @@ bool FsrFrameGenEngine::Shutdown()
 
 void FsrFrameGenEngine::SetUserState(bool enabled, uint32_t debugFlags)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (enabled != userEnabled_)
+    if (userEnabled_.exchange(enabled) != enabled)
     {
         pendingReset_.store(true, std::memory_order_release);
     }
-    userEnabled_ = enabled;
     userDebugFlags_ = debugFlags;
 }
 
 bool FsrFrameGenEngine::BeginPrepareFrame(const SomniumFrameSubmission& sub, uint64_t& outTargetFgFrameId)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
     outTargetFgFrameId = 0;
+    // A display change may still be draining SDK work after its timeout.
+    if (!lock) return false;
 
     if (!fgSwapChainContext_ || !ffx_ || !ffx_->IsReady())
         return false;
@@ -426,7 +430,8 @@ bool FsrFrameGenEngine::RecordPrepareFrame(
     ID3D12Resource* depthRes,
     ID3D12Resource* mvRes)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
     if (!cmdList || !fgContext_ || !ffx_ || !ffx_->dispatch || !depthRes || !mvRes || targetFgFrameId == 0)
         return false;
 
@@ -508,7 +513,8 @@ bool FsrFrameGenEngine::RecordPrepareFrame(
 
 void FsrFrameGenEngine::EndPrepareFrame(uint64_t unityFrameId, uint64_t targetFgFrameId, bool succeeded)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) return;
     if (succeeded && targetFgFrameId > 0)
     {
         preparedFgFrameId_ = targetFgFrameId;
@@ -525,7 +531,8 @@ void FsrFrameGenEngine::SubmitHudLessColor(
     uint32_t width,
     uint32_t height)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) return;
     if (!device_ || !queue_ || !d3d11Ctx || !d3d11On12 || !hudLessTex || width == 0 || height == 0 || !EnsureCommandObjects())
         return;
 
@@ -699,7 +706,8 @@ bool FsrFrameGenEngine::SubmitHudLessColorFromD3D12(
     uint32_t width,
     uint32_t height)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
     if (!device_ || !queue_ || !srcRes || width == 0 || height == 0 || !EnsureCommandObjects())
         return false;
 
@@ -834,7 +842,8 @@ bool FsrFrameGenEngine::RegisterExternalHudLessResource(
     uint32_t height,
     DXGI_FORMAT concreteFormat)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
     if (!res12 || width == 0 || height == 0)
         return false;
 
@@ -860,7 +869,8 @@ bool FsrFrameGenEngine::RegisterExternalHudLessResource(
 
 bool FsrFrameGenEngine::ClearExternalHudLessResource()
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock) return false;
     if (!externalHudLessRes_)
         return true;
 
@@ -1043,7 +1053,6 @@ void FsrFrameGenEngine::ConfigureForPresent(
     std::lock_guard<std::mutex> lock(mutex_);
     if (!fgSwapChainContext_ || !ffx_ || !ffx_->configure || !swapChain)
     {
-        realPresentCount_.fetch_add(1, std::memory_order_relaxed);
         activeGenerating_.store(false, std::memory_order_release);
         return;
     }
@@ -1080,19 +1089,19 @@ void FsrFrameGenEngine::ConfigureForPresent(
 
     if (!fgContext_)
     {
-        realPresentCount_.fetch_add(1, std::memory_order_relaxed);
         activeGenerating_.store(false, std::memory_order_release);
         return;
     }
 
     uint32_t dispatchFlags = 0;
-    if (userDebugFlags_ & SOMNIUM_FRAME_FG_DEBUG_TEAR_LINES)
+    const auto debugFlags = userDebugFlags_.load();
+    if (debugFlags & SOMNIUM_FRAME_FG_DEBUG_TEAR_LINES)
         dispatchFlags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES;
-    if (userDebugFlags_ & SOMNIUM_FRAME_FG_DEBUG_RESET_INDICATOR)
+    if (debugFlags & SOMNIUM_FRAME_FG_DEBUG_RESET_INDICATOR)
         dispatchFlags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_RESET_INDICATORS;
-    if (userDebugFlags_ & SOMNIUM_FRAME_FG_DEBUG_PACING)
+    if (debugFlags & SOMNIUM_FRAME_FG_DEBUG_PACING)
         dispatchFlags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES;
-    if (userDebugFlags_ & SOMNIUM_FRAME_FG_DEBUG_VIEW)
+    if (debugFlags & SOMNIUM_FRAME_FG_DEBUG_VIEW)
         dispatchFlags |= FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_VIEW;
 
     FfxApiResource hudLessFfx{};
@@ -1144,7 +1153,6 @@ void FsrFrameGenEngine::ConfigureForPresent(
     const bool activeNow = enableNow && rc == FFX_API_RETURN_OK;
     activeGenerating_.store(activeNow, std::memory_order_release);
 
-    realPresentCount_.fetch_add(1, std::memory_order_relaxed);
 }
 
 } // namespace somnium

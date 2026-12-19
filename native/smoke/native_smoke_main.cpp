@@ -908,6 +908,27 @@ int main(int argc, char** argv)
     // 6. Verify ResizeBuffers cleanly tears down & recreates double-buffered shared backbuffers + FG SwapChain
     bbRtv.Reset();
     backBuffer.Reset();
+#ifdef SOMNIUM_TEST_SLOW_DRAIN
+    ctx11->ClearState();
+    ctx11->Flush();
+    const ULONGLONG start = GetTickCount64();
+    if (swapChain->ResizeBuffers(3, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM, 0)
+        != DXGI_ERROR_WAS_STILL_DRAWING) return 11;
+    Somnium_SetFrameGenerationState(0, 0);
+    swapChain.Reset();
+    const ULONGLONG elapsed = GetTickCount64() - start;
+    if (elapsed < 3900 || elapsed > 4800) return 12;
+    Sleep(1800);
+    Somnium_GetRuntimeStatus(&st);
+    if (st.statusFlags & SOMNIUM_STATUS_FSR_FRAMEGEN_READY) return 13;
+    hr = factory2->CreateSwapChainForHwnd(dev11.Get(), hwnd, &scDesc, nullptr, nullptr, &swapChain);
+    Somnium_GetRuntimeStatus(&st);
+    if (FAILED(hr) || !swapChain || !(st.statusFlags & SOMNIUM_STATUS_FSR_FRAMEGEN_READY)) return 14;
+    swapChain.Reset();
+    DestroyWindow(hwnd);
+    std::printf("[PASS] 5s delayed FG drain: caller returned in %llu ms, released and recreated.\n", elapsed);
+    return 0;
+#endif
     HRESULT resizeHr = swapChain->ResizeBuffers(3, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM, 0);
     bool resizeOk = SUCCEEDED(resizeHr);
     if (resizeOk)

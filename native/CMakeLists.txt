@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.24)
 project(SomniumNative LANGUAGES CXX)
 
+option(SOMNIUM_TEST_SLOW_DRAIN "Build only in a separate test directory to exercise delayed display teardown" OFF)
+if(SOMNIUM_TEST_SLOW_DRAIN)
+    add_compile_definitions(SOMNIUM_TEST_SLOW_DRAIN)
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -81,6 +86,8 @@ target_link_libraries(Somnium.Proxy PRIVATE
     shlwapi.lib
 )
 if(MSVC)
+    # Keep the shared entry point usable even on systems without the VC++ redistributable.
+    set_property(TARGET Somnium.Proxy PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
     target_compile_options(Somnium.Proxy PRIVATE /W4 /EHsc /MP /utf-8)
 endif()
 

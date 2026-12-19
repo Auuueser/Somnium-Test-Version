@@ -6,7 +6,7 @@
 
 #include <mutex>
 #include <string>
-#include <vector>
+#include <initializer_list>
 
 namespace {
 
@@ -53,77 +53,74 @@ std::wstring FindSomniumNativeDllPath()
         return {};
     }
 
-    // 1. Explicit env var override (used by smoke tests & developer overrides)
-    wchar_t envPath[MAX_PATH * 2]{};
-    DWORD envLen = GetEnvironmentVariableW(L"SOMNIUM_NATIVE_DLL", envPath, static_cast<DWORD>(std::size(envPath)));
-    if (envLen > 0 && envLen < std::size(envPath) && FileExistsW(envPath))
-    {
-        return std::wstring(envPath, envLen);
-    }
-
-    // 2. Parse --doorstop-target-assembly from r2modman command line to isolate activation per profile
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    std::wstring bepInExRoot;
-    if (argv)
+    if (!argv) return {};
+    bool explicitTarget = false, disabled = false;
+    std::wstring target;
+    for (int i = 1; i < argc; ++i)
     {
-        for (int i = 0; i < argc; ++i)
+        std::wstring option(argv[i]);
+        const size_t eq = option.find(L'=');
+        const std::wstring key = option.substr(0, eq);
+        const bool isTarget = _wcsicmp(key.c_str(), L"--doorstop-target-assembly") == 0;
+        if (!isTarget && _wcsicmp(key.c_str(), L"--doorstop-enabled") != 0)
+            continue;
+        std::wstring value;
+        if (eq != std::wstring::npos) value = option.substr(eq + 1);
+        else if (i + 1 < argc && argv[i + 1][0] != L'-') value = argv[++i];
+        if (isTarget)
         {
-            std::wstring arg = argv[i];
-            if (_wcsicmp(arg.c_str(), L"--doorstop-target-assembly") == 0 && i + 1 < argc)
-            {
-                std::wstring target = argv[i + 1];
-                // Strip "...\BepInEx\core\BepInEx.Preloader.dll" -> "...\BepInEx"
-                size_t pos = target.rfind(L"\\BepInEx\\");
-                if (pos == std::wstring::npos)
-                    pos = target.rfind(L"/BepInEx/");
-                if (pos != std::wstring::npos)
-                {
-                    bepInExRoot = target.substr(0, pos + 8);
-                }
-                break;
-            }
+            if (explicitTarget) disabled = true;
+            explicitTarget = true;
+            target = value;
         }
-        LocalFree(argv);
+        else if (_wcsicmp(value.c_str(), L"true") != 0 && value != L"1")
+            disabled = true;
+    }
+    LocalFree(argv);
+    if (disabled) return {};
+
+    // A supplied profile is authoritative, even if empty, invalid or disabled.
+    std::wstring root;
+    if (explicitTarget)
+    {
+        for (auto& c : target) if (c == L'/') c = L'\\';
+        const std::wstring suffix = L"\\core\\BepInEx.Preloader.dll";
+        if (target.size() <= suffix.size() ||
+            _wcsicmp(target.c_str() + target.size() - suffix.size(), suffix.c_str()) != 0)
+            return {};
+        root = target.substr(0, target.size() - suffix.size());
+        if (_wcsicmp(PathFindFileNameW(root.c_str()), L"BepInEx") != 0)
+            return {};
+        wchar_t absolute[2048]{};
+        DWORD len = GetFullPathNameW(root.c_str(), static_cast<DWORD>(std::size(absolute)), absolute, nullptr);
+        if (!len || len >= std::size(absolute)) return {};
+        root = absolute;
+    }
+    else
+    {
+        // Standalone developer overrides never take precedence over a profile.
+        wchar_t envPath[MAX_PATH * 2]{};
+        DWORD envLen = GetEnvironmentVariableW(L"SOMNIUM_NATIVE_DLL", envPath, static_cast<DWORD>(std::size(envPath)));
+        if (envLen > 0 && envLen < std::size(envPath) && FileExistsW(envPath))
+            return envPath;
+        wchar_t exePath[MAX_PATH * 2]{};
+        DWORD len = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
+        if (!len || len >= std::size(exePath)) return {};
+        std::wstring exe(exePath, len);
+        root = exe.substr(0, exe.find_last_of(L"\\/")) + L"\\BepInEx";
     }
 
-    if (!bepInExRoot.empty())
+    for (const auto* folder : { L"Aueser-Somnium", L"Auuueser-Somnium", L"Somnium" })
     {
-        const std::vector<std::wstring> candidates = {
-            bepInExRoot + L"\\plugins\\Aueser-Somnium\\native\\Somnium.Native.dll",
-            bepInExRoot + L"\\plugins\\Auuueser-Somnium\\native\\Somnium.Native.dll",
-            bepInExRoot + L"\\plugins\\Somnium\\native\\Somnium.Native.dll",
-            bepInExRoot + L"\\plugins\\Auuueser-Somnium\\Somnium.Native.dll",
-        };
-        for (const auto& c : candidates)
-        {
-            if (FileExistsW(c))
-                return c;
-        }
+        const std::wstring plugin = root + L"\\plugins\\" + folder + L"\\";
+        if (!FileExistsW(plugin + L"Somnium.dll") || !FileExistsW(plugin + L"Somnium.Core.dll"))
+            continue;
+        const std::wstring native = plugin + L"native\\Somnium.Native.dll";
+        if (FileExistsW(native)) return native;
+        if (FileExistsW(plugin + L"Somnium.Native.dll")) return plugin + L"Somnium.Native.dll";
     }
-
-    // 3. Fallback: local BepInEx inside game folder (manual non-r2modman install)
-    wchar_t exePath[MAX_PATH * 2]{};
-    DWORD len = GetModuleFileNameW(nullptr, exePath, static_cast<DWORD>(std::size(exePath)));
-    if (len > 0 && len < std::size(exePath))
-    {
-        std::wstring dir(exePath, len);
-        size_t slash = dir.find_last_of(L"\\/");
-        if (slash != std::wstring::npos)
-            dir = dir.substr(0, slash);
-
-        const std::vector<std::wstring> localCandidates = {
-            dir + L"\\BepInEx\\plugins\\Aueser-Somnium\\native\\Somnium.Native.dll",
-            dir + L"\\BepInEx\\plugins\\Auuueser-Somnium\\native\\Somnium.Native.dll",
-            dir + L"\\BepInEx\\plugins\\Somnium\\native\\Somnium.Native.dll",
-        };
-        for (const auto& c : localCandidates)
-        {
-            if (FileExistsW(c))
-                return c;
-        }
-    }
-
     return {};
 }
 

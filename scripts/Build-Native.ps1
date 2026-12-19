@@ -16,7 +16,7 @@ if (-not (Test-Path $CmakeExe)) {
 }
 
 Write-Host "[Somnium] Configuring CMake (Visual Studio 17 2022, x64)..." -ForegroundColor Cyan
-& $CmakeExe -S $NativeDir -B $BuildDir -G "Visual Studio 17 2022" -A x64
+& $CmakeExe -S $NativeDir -B $BuildDir -G "Visual Studio 17 2022" -A x64 -DSOMNIUM_TEST_SLOW_DRAIN=OFF
 if ($LASTEXITCODE -ne 0) { throw "CMake configure failed." }
 
 Write-Host "[Somnium] Building Somnium.Native, Somnium.Proxy (d3d11.dll), and Somnium.NativeSmoke ($Configuration)..." -ForegroundColor Cyan

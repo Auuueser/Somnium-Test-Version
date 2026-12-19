@@ -14,7 +14,9 @@ public enum CompatibilityIssue
     Installed = 32,
     ProxyConflict = 64,
     InstallFailed = 128,
-    ProxyInactive = 256
+    ProxyInactive = 256,
+    Incomplete = 512,
+    Outdated = 1024
 }
 
 public sealed class CompatibilityNotice
@@ -29,13 +31,16 @@ public sealed class CompatibilityNotice
     {
         var flags = (SomniumStatusFlags)status.StatusFlags;
         var issues = CompatibilityIssue.None;
-        if (setup != ProxySetup.None && ProxyInstaller.Needed(enabled, frameGeneration, flags))
+        if (enabled && frameGeneration && setup == ProxySetup.Outdated)
+            issues = CompatibilityIssue.Outdated;
+        else if (setup != ProxySetup.None && ProxyInstaller.Requested(enabled, frameGeneration, flags))
         {
             issues = setup switch
             {
                 ProxySetup.Installed => CompatibilityIssue.Installed,
                 ProxySetup.Conflict => CompatibilityIssue.ProxyConflict,
                 ProxySetup.AlreadyPresent => CompatibilityIssue.ProxyInactive,
+                ProxySetup.Incomplete => CompatibilityIssue.Incomplete,
                 _ => CompatibilityIssue.InstallFailed
             };
         }
@@ -75,6 +80,14 @@ public sealed class CompatibilityNotice
 
     public (string Title, string Detail) Message(bool chinese, in SomniumRuntimeStatus status)
     {
+        if (Visible == CompatibilityIssue.Incomplete)
+            return chinese ? ("组件不完整或无法加载", "请修复 Somnium 和 VC++ x64 运行库，未写入游戏目录。") :
+                ("Runtime unavailable", "Repair Somnium and the VC++ x64 runtime. No files installed.");
+
+        if (Visible == CompatibilityIssue.Outdated)
+            return chinese ? ("帧生成组件版本不同", "请按说明更新 d3d11.dll。现有文件已保留。") :
+                ("Frame generation version differs", "See the update guide. The existing d3d11.dll was kept.");
+
         if (Visible == CompatibilityIssue.Installed)
             return chinese ? ("帧生成组件已安装", "请重启游戏一次，即可启用帧生成。") :
                 ("Frame generation installed", "Restart the game once to enable frame generation.");

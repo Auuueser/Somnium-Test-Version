@@ -9,6 +9,8 @@ public sealed class ProxyInstallerTests : IDisposable
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("Somnium-");
     private readonly byte[] _payload = { 0x4d, 0x5a, 1, 2, 3 };
     private string Exe => Path.Combine(_root.FullName, "Lethal Company.exe");
+    private string Plugin => Path.Combine(_root.FullName, "profile", "Somnium.dll");
+    private string Record => Path.Combine(_root.FullName, "Somnium.d3d11.install");
     private string Target => Path.Combine(_root.FullName, "d3d11.dll");
 
     public ProxyInstallerTests() => File.WriteAllText(Exe, "game");
@@ -17,7 +19,7 @@ public sealed class ProxyInstallerTests : IDisposable
     private ProxySetup Install()
     {
         using var source = new MemoryStream(_payload);
-        return ProxyInstaller.Install(Exe, source);
+        return ProxyInstaller.Install(Exe, source, Plugin);
     }
 
     [Fact]
@@ -29,6 +31,73 @@ public sealed class ProxyInstallerTests : IDisposable
         Assert.Equal(ProxySetup.AlreadyPresent, Install());
         Assert.Equal(2020, File.GetLastWriteTimeUtc(Target).Year);
         Assert.Empty(_root.GetFiles("*.tmp"));
+    }
+
+    [Fact]
+    public void ProfilesShareOneRecordWithoutAdoptingUnknownFiles()
+    {
+        Assert.Equal(ProxySetup.Installed, Install());
+        string second = Path.Combine(_root.FullName, "other", "Somnium.dll");
+        for (int i = 0; i < 2; ++i)
+        {
+            using var bundled = new MemoryStream(_payload);
+            Assert.Equal(ProxySetup.None, ProxyInstaller.RegisterProfile(Exe, second, bundled));
+        }
+        var lines = File.ReadAllLines(Record);
+        Assert.Equal(5, lines.Length);
+        Assert.Equal(Target, lines[2]);
+        Assert.Equal(Plugin, lines[3]);
+        Assert.Equal(second, lines[4]);
+        File.Delete(Record);
+        using var newer = new MemoryStream(new byte[] { 4, 5, 6 });
+        Assert.Equal(ProxySetup.Outdated, ProxyInstaller.RegisterProfile(Exe, second, newer));
+        Assert.False(File.Exists(Record));
+        Assert.Equal(_payload, File.ReadAllBytes(Target));
+    }
+
+    [Fact]
+    public void FailedRecordCreationLeavesNoComponentOrTemporaryFile()
+    {
+        File.WriteAllText(Record, "foreign");
+        Assert.Throws<IOException>(() => Install());
+        Assert.False(File.Exists(Target));
+        Assert.Equal("foreign", File.ReadAllText(Record));
+        Assert.Empty(_root.GetFiles("*.tmp"));
+    }
+
+    [Fact]
+    public void AbsentLoaderWrongAbiAndNativeFailuresBlockInstallation()
+    {
+        var status = new SomniumRuntimeStatus();
+        Assert.False(ProxyInstaller.RuntimeReady(status));
+        status.AbiVersion = SomniumConstants.NativeAbiVersion;
+        Assert.False(ProxyInstaller.RuntimeReady(status));
+        status.StatusFlags = (uint)SomniumStatusFlags.FfxLoaderLoaded;
+        Assert.True(ProxyInstaller.RuntimeReady(status));
+        status.LastErrorCode = -6;
+        Assert.False(ProxyInstaller.RuntimeReady(status));
+        status.LastErrorCode = 0;
+        ++status.AbiVersion;
+        Assert.False(ProxyInstaller.RuntimeReady(status));
+    }
+
+    [Fact]
+    public void ManifestRejectsMissingAndCorruptComponents()
+    {
+        var text = new System.Text.StringBuilder();
+        foreach (string name in new[] { "Somnium.Native.dll", "amd_fidelityfx_loader_dx12.dll",
+            "amd_fidelityfx_upscaler_dx12.dll", "amd_fidelityfx_framegeneration_dx12.dll" })
+        {
+            File.WriteAllBytes(Path.Combine(_root.FullName, name), _payload);
+            text.AppendLine(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(_payload)) + " " + name);
+        }
+        bool Valid() => ProxyInstaller.VerifyRuntime(_root.FullName, new MemoryStream(System.Text.Encoding.UTF8.GetBytes(text.ToString())));
+        Assert.True(Valid());
+        var path = Path.Combine(_root.FullName, "amd_fidelityfx_upscaler_dx12.dll");
+        File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
+        Assert.False(Valid());
+        File.Delete(path);
+        Assert.False(Valid());
     }
 
     [Fact]
@@ -51,11 +120,11 @@ public sealed class ProxyInstallerTests : IDisposable
     [Fact]
     public void InvalidPackageOrHostWritesNothing()
     {
-        Assert.Equal(ProxySetup.Failed, ProxyInstaller.Install(Exe, null));
+        Assert.Equal(ProxySetup.Failed, ProxyInstaller.Install(Exe, null, Plugin));
         using var source = new MemoryStream(_payload);
         string other = Path.Combine(_root.FullName, "Other.exe");
         File.WriteAllText(other, "other");
-        Assert.Equal(ProxySetup.Failed, ProxyInstaller.Install(other, source));
+        Assert.Equal(ProxySetup.Failed, ProxyInstaller.Install(other, source, Plugin));
         File.Delete(Exe);
         Assert.Equal(ProxySetup.Failed, Install());
         Assert.False(File.Exists(Target));
@@ -64,14 +133,16 @@ public sealed class ProxyInstallerTests : IDisposable
     [Fact]
     public void CheckOnlyWhenFrameGenerationNeedsSetup()
     {
-        Assert.True(ProxyInstaller.Needed(true, true, SomniumStatusFlags.FfxLoaderLoaded));
-        Assert.False(ProxyInstaller.Needed(false, true, 0));
-        Assert.False(ProxyInstaller.Needed(true, false, 0));
-        Assert.False(ProxyInstaller.Needed(true, true, SomniumStatusFlags.ProxyActive));
-        Assert.False(ProxyInstaller.Needed(true, true, SomniumStatusFlags.FsrDeviceUnsupported));
+        Assert.True(ProxyInstaller.Requested(true, true, SomniumStatusFlags.FfxLoaderLoaded));
+        Assert.False(ProxyInstaller.Requested(false, true, 0));
+        Assert.False(ProxyInstaller.Requested(true, false, 0));
+        Assert.False(ProxyInstaller.Requested(true, true, SomniumStatusFlags.ProxyActive));
+        Assert.False(ProxyInstaller.Requested(true, true, SomniumStatusFlags.FsrDeviceUnsupported));
     }
 
     [Theory]
+    [InlineData(ProxySetup.Incomplete, CompatibilityIssue.Incomplete)]
+    [InlineData(ProxySetup.Outdated, CompatibilityIssue.Outdated)]
     [InlineData(ProxySetup.Installed, CompatibilityIssue.Installed)]
     [InlineData(ProxySetup.Conflict, CompatibilityIssue.ProxyConflict)]
     [InlineData(ProxySetup.Failed, CompatibilityIssue.InstallFailed)]

@@ -24,7 +24,7 @@ public:
     {
         InitCopyObjects();
         if (!cmdList_ || !fence_ || !fenceEvent_ ||
-            (isSidecarNativeDx11_ && (!ctx11_4_ || !bbFence11_ || !bbFence12_)))
+            (isSidecarNativeDx11_ && (!ctx11_4_ || !readyFence_.Valid() || !doneFence_.Valid())))
             return;
         for (const auto& allocator : cmdAllocs_)
             if (!allocator) return;
@@ -45,6 +45,7 @@ public:
     ~SomniumSwapChainProxy()
     {
         ReleaseBridgedBackBuffer();
+        if (pendingDrain_) CloseHandle(pendingDrain_);
         if (fenceEvent_)
             CloseHandle(fenceEvent_);
     }
@@ -81,7 +82,7 @@ public:
     {
         ULONG c = runtime_->DropSwapChainReference(refCount_);
         // Keep in-flight buffers alive on a stalled device rather than freeing them.
-        if (c == 0 && FinishPendingDrain() && WaitCopyGpu())
+        if (c == 0 && WaitCopyGpu())
         {
             auto* runtime = runtime_;
             // Detach callbacks while the underlying chain is still alive.
@@ -297,9 +298,13 @@ private:
     // Unity's window. Don't block that window thread inside the SDK drain.
     inline static thread_local bool servicingWindow_ = false;
 
-    static DWORD WINAPI DrainFrameGeneration(void* engine)
+    static DWORD WINAPI DrainFrameGeneration(void* context)
     {
-        return static_cast<FsrFrameGenEngine*>(engine)->OnBeforeResize() ? 1 : 0;
+        auto* self = static_cast<SomniumSwapChainProxy*>(context);
+        const bool ok = self->runtime_->FrameGen().OnBeforeResize();
+        if (!ok) self->runtime_->ReportRenderFailure(-6);
+        self->Release(); // May be the last reference if the caller timed out.
+        return ok ? 1 : 0;
     }
 
     // A slow driver may outlive a resize request. Keep the chain alive and
@@ -325,8 +330,15 @@ private:
             GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId())
             return fg.OnBeforeResize();
 
-        pendingDrain_ = CreateThread(nullptr, 0, DrainFrameGeneration, &fg, 0, nullptr);
-        if (!pendingDrain_) return false;
+        // The worker owns the proxy until the SDK finishes, including after
+        // a timeout. Its final Release tears down the chain and frees the claim.
+        AddRef();
+        pendingDrain_ = CreateThread(nullptr, 0, DrainFrameGeneration, this, 0, nullptr);
+        if (!pendingDrain_)
+        {
+            Release();
+            return false;
+        }
         servicingWindow_ = true;
         const auto start = GetTickCount64();
         constexpr DWORD timeoutMs = 4000;
@@ -411,18 +423,8 @@ private:
                 SUCCEEDED(dev11->QueryInterface(IID_PPV_ARGS(&dev11_5_))) && dev11_5_ &&
                 SUCCEEDED(ctx11->QueryInterface(IID_PPV_ARGS(&ctx11_4_))) && ctx11_4_)
             {
-                HRESULT hr = dev12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&bbFence12_));
-                if (SUCCEEDED(hr) && bbFence12_)
-                {
-                    HANDLE hFence = nullptr;
-                    hr = dev12->CreateSharedHandle(bbFence12_.Get(), nullptr, GENERIC_ALL, nullptr, &hFence);
-                    if (SUCCEEDED(hr) && hFence)
-                    {
-                        hr = dev11_5_->OpenSharedFence(hFence, IID_PPV_ARGS(&bbFence11_));
-                        CloseHandle(hFence);
-                    }
-                }
-                if (!bbFence11_ || !bbFence12_)
+                if (!readyFence_.Create(dev12, dev11_5_.Get()) ||
+                    !doneFence_.Create(dev12, dev11_5_.Get()))
                 {
                     LogError("SwapChainProxy: failed to create shared backbuffer GPU fence for Native DX11 sidecar.");
                 }
@@ -635,7 +637,7 @@ private:
         {
             if (ctx11 && ctx11_4_ && queue && unityBackBufferD3D11_ &&
                 sharedBackBuffer11_[0] && sharedBackBuffer12_[0] &&
-                bbFence11_ && bbFence12_ && cmdAllocs_[0] && cmdList_)
+                readyFence_.Valid() && doneFence_.Valid() && cmdAllocs_[0] && cmdList_)
             {
                 const uint32_t bbSlot = activeSlot_;
                 activeSlot_ = (activeSlot_ + 1) % kSharedBackBufferCount;
@@ -643,17 +645,17 @@ private:
                 // GPU-side wait so DX11 never overwrites sharedBackBuffer11_[bbSlot] while DX12 is still copying from it
                 if (slotCopyDoneVal_[bbSlot] > 0)
                 {
-                    if (!CheckGpu(SUCCEEDED(ctx11_4_->Wait(bbFence11_.Get(), slotCopyDoneVal_[bbSlot])), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
+                    if (!CheckGpu(SUCCEEDED(ctx11_4_->Wait(doneFence_.dx11.Get(), slotCopyDoneVal_[bbSlot])), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
                 }
 
                 // 1. Native DX11 copies Unity's finished backbuffer (World + UI) into sharedBackBuffer11_[bbSlot]
                 ctx11->CopyResource(sharedBackBuffer11_[bbSlot].Get(), unityBackBufferD3D11_.Get());
-                const uint64_t bbReadyVal = ++bbFenceVal_;
-                if (!CheckGpu(SUCCEEDED(ctx11_4_->Signal(bbFence11_.Get(), bbReadyVal)), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
+                const uint64_t bbReadyVal = ++readyFence_.value;
+                if (!CheckGpu(SUCCEEDED(ctx11_4_->Signal(readyFence_.dx11.Get(), bbReadyVal)), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
                 ctx11->Flush();
 
                 // 2. Sidecar DX12 waits for DX11 copy, then copies sharedBackBuffer12_[bbSlot] -> FG SwapChain backbuffer
-                if (!CheckGpu(SUCCEEDED(queue->Wait(bbFence12_.Get(), bbReadyVal)), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
+                if (!CheckGpu(SUCCEEDED(queue->Wait(readyFence_.dx12.Get(), bbReadyVal)), __FUNCTION__)) return DXGI_ERROR_DEVICE_RESET;
 
                 const uint32_t cmdSlot = copySlot_;
                 copySlot_ = (copySlot_ + 1) % kCopyRingSize;
@@ -693,8 +695,8 @@ private:
                     queue->ExecuteCommandLists(1, lists);
                 }
 
-                const uint64_t copyDoneVal = ++bbFenceVal_;
-                if (!CheckGpu(SUCCEEDED(queue->Signal(bbFence12_.Get(), copyDoneVal)), __FUNCTION__))
+                const uint64_t copyDoneVal = ++doneFence_.value;
+                if (!CheckGpu(SUCCEEDED(queue->Signal(doneFence_.dx12.Get(), copyDoneVal)), __FUNCTION__))
                 {
                     // No DX11 hand-off is safe unless the DX12 copy has finished.
                     if (!WaitCopyGpu()) copyFenceVals_[cmdSlot] = UINT64_MAX;
@@ -803,7 +805,8 @@ private:
                 static_cast<unsigned>(hr), syncInterval, presentFlags);
         }
         runtime_->DrainD3D12InfoQueue("Present");
-        runtime_->RecordPresentFps();
+        runtime_->FrameGen().OnPresentResult(hr == S_OK);
+        if (hr == S_OK) runtime_->RecordPresentFps();
 
         if (!isSidecarNativeDx11_)
         {
@@ -836,9 +839,28 @@ private:
     ComPtr<ID3D11DeviceContext4> ctx11_4_;
     ComPtr<ID3D11Texture2D> sharedBackBuffer11_[kSharedBackBufferCount];
     ComPtr<ID3D12Resource> sharedBackBuffer12_[kSharedBackBufferCount];
-    ComPtr<ID3D12Fence> bbFence12_;
-    ComPtr<ID3D11Fence> bbFence11_;
-    uint64_t bbFenceVal_ = 0;
+    // One signaler per timeline. A later DX11 write must never satisfy
+    // the wait for DX12 to finish reading a previous buffer slot.
+    struct SharedFence
+    {
+        ComPtr<ID3D12Fence> dx12;
+        ComPtr<ID3D11Fence> dx11;
+        uint64_t value = 0;
+
+        bool Valid() const { return dx12 && dx11; }
+
+        bool Create(ID3D12Device* dev12, ID3D11Device5* dev11)
+        {
+            if (FAILED(dev12->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&dx12))))
+                return false;
+            HANDLE handle = nullptr;
+            if (FAILED(dev12->CreateSharedHandle(dx12.Get(), nullptr, GENERIC_ALL, nullptr, &handle)))
+                return false;
+            HRESULT hr = dev11->OpenSharedFence(handle, IID_PPV_ARGS(&dx11));
+            CloseHandle(handle);
+            return SUCCEEDED(hr) && Valid();
+        }
+    } readyFence_, doneFence_;
     uint64_t slotCopyDoneVal_[kSharedBackBufferCount]{};
     uint32_t activeSlot_ = 0;
 

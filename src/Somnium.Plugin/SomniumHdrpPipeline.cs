@@ -143,7 +143,7 @@ internal sealed class SomniumHdrpPipeline : IDisposable
     public bool IsPauseMenuOpen => _lastPauseMenuOpen;
     public FrameGenerationRestart PendingRestart =>
         _native.Setup == ProxySetup.Installed &&
-        ProxyInstaller.Needed(_settings.Enabled, _settings.FrameGenerationEnabled, _native.StatusFlags)
+        ProxyInstaller.Requested(_settings.Enabled, _settings.FrameGenerationEnabled, _native.StatusFlags)
             ? FrameGenerationRestart.EnableGeneration
             : FrameGenerationStartup.PendingChange(_native.StatusFlags, _settings.Enabled, _settings.FrameGenerationEnabled);
     public bool IsFrameGenBypassedInMenu => _settings.FrameGenBypassInMenus && (!IsGameplayCameraActive || _lastPauseMenuOpen);

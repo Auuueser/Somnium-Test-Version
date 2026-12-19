@@ -14,6 +14,8 @@ internal sealed class NativeBridge : IDisposable
     private const int SubmissionRingSize = 16;
 
     private readonly ManualLogSource _logger;
+    private readonly string _pluginDirectory;
+    private bool _profileChecked;
     private readonly IntPtr[] _submissionBuffers = new IntPtr[SubmissionRingSize];
     private int _ringIndex;
     private IntPtr _renderEventFunc;
@@ -39,6 +41,7 @@ internal sealed class NativeBridge : IDisposable
     public unsafe NativeBridge(ManualLogSource logger, string pluginDirectory)
     {
         _logger = logger;
+        _pluginDirectory = pluginDirectory;
         for (int i = 0; i < SubmissionRingSize; i++)
         {
             _submissionBuffers[i] = Marshal.AllocHGlobal(sizeof(SomniumFrameSubmission));
@@ -113,7 +116,7 @@ internal sealed class NativeBridge : IDisposable
 
     public void EnsureFrameGenerationComponent(bool enabled, bool generation)
     {
-        if (Setup != ProxySetup.None || !ProxyInstaller.Needed(enabled, generation, StatusFlags) ||
+        if (Setup != ProxySetup.None || _profileChecked ||
             !Environment.Is64BitProcess || !RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
             Environment.GetEnvironmentVariable("SOMNIUM_DISABLE") == "1" ||
             Environment.GetEnvironmentVariable("SOMNIUM_DISABLE_SWAPCHAIN_PROXY") == "1")
@@ -121,8 +124,29 @@ internal sealed class NativeBridge : IDisposable
 
         try
         {
-            using var bundled = typeof(SomniumPlugin).Assembly.GetManifestResourceStream("Somnium.Proxy.d3d11.dll");
-            Setup = ProxyInstaller.Install(BepInEx.Paths.ExecutablePath, bundled);
+            var assembly = typeof(SomniumPlugin).Assembly;
+            string executable = BepInEx.Paths.ExecutablePath;
+            string plugin = Path.Combine(_pluginDirectory, "Somnium.dll");
+            if ((StatusFlags & SomniumStatusFlags.ProxyActive) != 0)
+            {
+                _profileChecked = true;
+                using var current = assembly.GetManifestResourceStream("Somnium.Proxy.d3d11.dll");
+                if (current != null) Setup = ProxyInstaller.RegisterProfile(executable, plugin, current);
+                return;
+            }
+            if (!ProxyInstaller.Requested(enabled, generation, StatusFlags)) return;
+            using var bundled = assembly.GetManifestResourceStream("Somnium.Proxy.d3d11.dll");
+            using var manifest = assembly.GetManifestResourceStream("Somnium.runtime");
+            if (bundled == null || !TryGetRuntimeStatus(out var status) ||
+                !ProxyInstaller.RuntimeReady(status) ||
+                !ProxyInstaller.VerifyRuntime(Path.Combine(_pluginDirectory, "native"), manifest))
+            {
+                Setup = ProxySetup.Incomplete;
+                _logger.LogWarning("Somnium runtime missing, incompatible or damaged. Game folder left unchanged.");
+                return;
+            }
+            if (!ProxyInstaller.Requested(enabled, generation, StatusFlags)) return;
+            Setup = ProxyInstaller.Install(executable, bundled, plugin);
             if (Setup == ProxySetup.Installed)
                 _logger.LogInfo("Installed the bundled Somnium d3d11.dll beside Lethal Company.exe. Restart the game once.");
             else
@@ -130,6 +154,11 @@ internal sealed class NativeBridge : IDisposable
         }
         catch (Exception ex)
         {
+            if (_profileChecked)
+            {
+                _logger.LogWarning($"Could not check the shared Somnium installation: {ex.Message}");
+                return;
+            }
             Setup = ProxySetup.Failed;
             _logger.LogWarning($"Could not install the frame generation component: {ex.Message}");
         }

@@ -18,6 +18,21 @@
                       LogicalName="Somnium.Proxy.d3d11.dll" />
     <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.3" PrivateAssets="all" />
   </ItemGroup>
+  <Target Name="EmbedRuntimeChecksums" BeforeTargets="PrepareForBuild"
+          Condition="Exists('../../artifacts/native/$(Configuration)/Somnium.Native.dll')">
+    <ItemGroup>
+      <RuntimeBinary Include="../../artifacts/native/$(Configuration)/Somnium.Native.dll;../../artifacts/native/$(Configuration)/amd_fidelityfx_*_dx12.dll" />
+    </ItemGroup>
+    <GetFileHash Files="@(RuntimeBinary)" Algorithm="SHA256">
+      <Output TaskParameter="Items" ItemName="CheckedRuntime" />
+    </GetFileHash>
+    <WriteLinesToFile File="$(IntermediateOutputPath)Somnium.runtime"
+                      Lines="@(CheckedRuntime->'%(FileHash) %(Filename)%(Extension)')"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <EmbeddedResource Include="$(IntermediateOutputPath)Somnium.runtime" LogicalName="Somnium.runtime" />
+    </ItemGroup>
+  </Target>
 
   <ItemGroup>
     <ProjectReference Include="..\Somnium.Core\Somnium.Core.csproj" />

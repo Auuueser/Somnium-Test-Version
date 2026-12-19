@@ -29,6 +29,7 @@ function Invoke-TestDeploy {
 [void][IO.Directory]::CreateDirectory($game)
 [void][IO.Directory]::CreateDirectory((Split-Path $scriptPath))
 Copy-Item -LiteralPath (Join-Path $root 'scripts\Deploy-Somnium.ps1') -Destination $scriptPath
+Copy-Item -LiteralPath (Join-Path $root 'scripts\Remove-SomniumProxy.ps1') -Destination (Split-Path $scriptPath)
 foreach ($ext in 'dll','pdb') {
     Write-Fixture "$lab\src\Somnium.Plugin\bin\Release\netstandard2.1\Somnium.$ext" 'mock'
     Write-Fixture "$lab\src\Somnium.Core\bin\Release\netstandard2.1\Somnium.Core.$ext" 'mock'
@@ -80,4 +81,23 @@ Assert-Contents $dll 'other mod'
 Write-Fixture $runtime 'incomplete'
 Assert-Refused { Invoke-TestDeploy -InstallProxy -BackupExistingProxy } 'Incomplete AMD'
 Assert-Contents $dll 'other mod'
-Write-Host "PASS - clean install, collision, update, replacement, rollback, backup and runtime checks."
+
+# Shared automatic install with two known profiles. Use only this fixture's files.
+$auto = Join-Path $game 'Somnium.d3d11.install'
+$first = Join-Path $lab 'first\Somnium.dll'
+$second = Join-Path $lab 'second\Somnium.dll'
+Write-Fixture (Join-Path $game 'Lethal Company.exe') 'game'
+Write-Fixture $dll 'bundled proxy'
+$digest = (Get-FileHash $dll).Hash
+@('Somnium proxy v1', $digest, $dll, $first, $second) | Set-Content -LiteralPath $auto -Encoding utf8
+Write-Fixture $second 'installed'
+Assert-Refused { Invoke-TestDeploy -UninstallProxy } 'Still in use'
+Assert-Contents $dll 'bundled proxy'
+Remove-Item -LiteralPath $second
+Write-Fixture $dll 'replacement'
+Assert-Refused { Invoke-TestDeploy -UninstallProxy } 'has changed'
+Assert-Contents $dll 'replacement'
+Write-Fixture $dll 'bundled proxy'
+Invoke-TestDeploy -UninstallProxy
+if ((Test-Path $dll) -or (Test-Path $auto)) { throw 'Incomplete cleanup' }
+Write-Host "PASS - clean install, collision, update, replacement, rollback, shared profile cleanup and runtime checks."

@@ -251,6 +251,11 @@ public:
     bool IsUnsupported() const { return unsupported_.load(); }
     bool IsSwapChainWrapped() const { return fgSwapChainContext_ != nullptr; }
     bool IsContextReady() const { return fgContext_ != nullptr; }
+    void OnPresentResult(bool presented)
+    {
+        if (presented) realPresentCount_.fetch_add(1, std::memory_order_relaxed);
+        else activeGenerating_.store(false, std::memory_order_release);
+    }
     bool IsActivelyGenerating() const { return activeGenerating_.load(std::memory_order_acquire); }
 
     uint64_t GetPrepareCount() const { return prepareCount_.load(std::memory_order_relaxed); }
@@ -316,14 +321,14 @@ private:
     uint64_t lastPreparedUnityFrameId_ = 0;
     uint64_t lastHudLessUnityFrameId_ = 0;
     std::atomic<bool> pendingReset_{ true };
-    bool userEnabled_ = false;
+    std::atomic<bool> userEnabled_{ false };
     bool frameRequestedFg_ = false;
     bool frameRequestedHudLess_ = false;
     bool frameRequestedAsync_ = false;
     bool wasEnabledLastPresent_ = false;
     bool loggedFirstHudLessDesc_ = false;
     uint32_t activeConfigureLogCount_ = 0;
-    uint32_t userDebugFlags_ = 0;
+    std::atomic<uint32_t> userDebugFlags_{ 0 };
 
     // 4-slot ring buffer of concrete-format HUD-less world color textures so Frame N never overwrites in-flight FG presents
     ComPtr<ID3D12Resource> hudLessCopies_[kFgRingSize];

@@ -54,6 +54,18 @@ try {
         throw 'Embedded d3d11.dll is stale. Rebuild Somnium.Plugin after Build-Native.'
     }
 } finally { $bundled.Dispose() }
+$runtime = $plugin.GetManifestResourceStream('Somnium.runtime')
+if (!$runtime) { throw 'Missing embedded native checksums. Rebuild Somnium.Plugin.' }
+$reader = [IO.StreamReader]::new($runtime)
+try {
+    $checksums = @($reader.ReadToEnd().Trim() -split '\r?\n')
+    foreach ($entry in $files.Keys | Where-Object { $_ -like 'plugins/native/*' }) {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $root $files[$entry])).Hash
+        if ($checksums -notcontains "$hash $([IO.Path]::GetFileName($entry))") {
+            throw "Stale native checksums for $entry. Rebuild Somnium.Plugin."
+        }
+    }
+} finally { $reader.Dispose() }
 
 $out = New-Item -ItemType Directory -Force -Path "$root\artifacts\thunderstore"
 $zip = Join-Path $out.FullName "$($metadata.name)-$version.zip"

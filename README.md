@@ -49,7 +49,7 @@
 1. 用 r2modman 或 Thunderstore Mod Manager 安装 Somnium 并启动游戏。
 2. 首次启用帧生成时自动安装组件。看到安装成功提示后，**重启游戏一次**。
 
-游戏目录已有的 `d3d11.dll` 不会被覆盖。卸载时仅移除确认由 Somnium 安装且其他配置不再使用的文件。
+已有的 `d3d11.dll` 不会被覆盖。组件可跨配置共用。[更新与卸载](https://github.com/Auuueser/Somnium-Test-Version/blob/main/docs/BUILD.md#cleanup)
 
 `Esc` → 右上角显示器图标，快速切换画质、帧生成和 Anti-Lag 2。按 `F10` 查看帧率和实际版本。更多设置可用 [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/)。
 
@@ -92,7 +92,7 @@ AMD hardware guidelines. Tested on **RX 7900 XTX**. Requires DX12 support. FSR 3
 1. Install Somnium with r2modman or Thunderstore Mod Manager and launch the game.
 2. Frame Generation installs its component automatically on first use. **Restart the game once** when prompted.
 
-Somnium keeps any existing `d3d11.dll` in the game folder. On uninstall, remove the file only if Somnium installed it and no other profile needs it.
+Profiles share the component. Existing `d3d11.dll` files are never overwritten. [Update or uninstall](https://github.com/Auuueser/Somnium-Test-Version/blob/main/docs/BUILD.md#cleanup)
 
 Press `Esc` and select the monitor icon in the top right to change quality, Frame Generation and Anti-Lag 2. Press `F10` for FPS and the active FSR version. [LethalConfig](https://thunderstore.io/c/lethal-company/p/AinaVT/LethalConfig/) offers more settings.
 

@@ -19,7 +19,24 @@ dotnet test tests\Somnium.Core.Tests\Somnium.Core.Tests.csproj -c Release
 .\artifacts\native\Release\Somnium.NativeSmoke.exe --protection
 .\artifacts\native\Release\Somnium.NativeSmoke.exe --sidecar
 .\artifacts\native\Release\Somnium.NativeSmoke.exe
+.\scripts\Pack-Thunderstore.ps1
+.\tests\ProxyIsolation.Tests.ps1
 ```
+
+<a id="cleanup"></a>
+## 更新与卸载 / Update or uninstall
+
+只有移除所有配置中的 Somnium，或需要更换共享组件时才清理。退出游戏并从各配置卸载 Somnium，将 [Remove-SomniumProxy.ps1](../scripts/Remove-SomniumProxy.ps1) 保存到 `Lethal Company.exe` 旁，在该目录使用 PowerShell 运行下方命令。更新时再用管理器安装新版，按提示启动并重启游戏。
+
+For full removal or component replacement, close the game and uninstall Somnium from all profiles. Save [Remove-SomniumProxy.ps1](../scripts/Remove-SomniumProxy.ps1) beside `Lethal Company.exe` and run this command in PowerShell from the game folder. To update, reinstall the latest mod through the manager and restart the game when prompted.
+
+```powershell
+.\Remove-SomniumProxy.ps1
+```
+
+工具核对自动安装记录、文件内容和已登记配置。若检测到文件被替换、其他配置仍在使用或缺少记录，会停止清理。旧版无记录的文件仅在确认来源后手动处理。
+
+Cleanup checks the installation record, file contents and registered profiles. It stops if the file changed, another registered profile uses it, or the record is missing. For older installations without records, verify ownership before manual removal.
 
 ## 本地测试 / Local testing
 

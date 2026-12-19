@@ -10,6 +10,7 @@ internal sealed class SomniumOverlay
     private readonly SomniumHdrpPipeline _pipeline;
     private readonly SomniumConfig _config;
     private readonly CompatibilityPopup _popup;
+    private readonly PresentationMonitor _output = new();
 
     private GUIStyle? _boxStyle;
     private GUIStyle? _textStyle;
@@ -48,7 +49,9 @@ internal sealed class SomniumOverlay
                 _renderFps = (Time.frameCount - _lastSampleFrame) / (now - _lastSampleTime);
             _lastSampleFrame = Time.frameCount;
             _lastSampleTime = now;
-            if (_native.TryGetRuntimeStatus(out _cachedStatus) || _native.Setup != ProxySetup.None)
+            bool valid = _native.TryGetRuntimeStatus(out _cachedStatus);
+            _output.Observe(now, valid && Application.isFocused, _cachedStatus);
+            if (valid || _native.Setup != ProxySetup.None)
                 _popup.Observe(_cachedStatus, _native.Setup);
             if (_config.OverlayEnabled.Value)
             {
@@ -152,7 +155,11 @@ internal sealed class SomniumOverlay
         {
             fgLine = "FG: OFF";
         }
-        else if (flags.HasFlag(SomniumStatusFlags.FsrFrameGenActive))
+        else if (_output.Stalled || !Application.isFocused)
+        {
+            fgLine = "FG: Paused";
+        }
+        else if (_output.Generating)
         {
             fgLine = $"FG: FSR3 {_cachedStatus.FsrFrameGenVersionMajor}.{_cachedStatus.FsrFrameGenVersionMinor}.{_cachedStatus.FsrFrameGenVersionPatch} ACTIVE " +
                      $"({_config.FrameGenUiMode.Value}) | Gen:{_cachedStatus.InterpolatedPresentCount}";
@@ -190,8 +197,8 @@ internal sealed class SomniumOverlay
             al2Line = "Anti-Lag 2: Standby";
         }
 
-        string displayFpsText = _cachedStatus.EffectivePresentedFps > 0.1f
-            ? (flags.HasFlag(SomniumStatusFlags.FsrFrameGenActive)
+        string displayFpsText = _output.Presenting && !_output.Stalled && _cachedStatus.EffectivePresentedFps > 0.1f
+            ? (_output.Generating
                 ? $"Display (FG): {_cachedStatus.EffectivePresentedFps:0.0} FPS"
                 : $"Display: {_cachedStatus.EffectivePresentedFps:0.0} FPS")
             : "Display: -- FPS";
