@@ -93,6 +93,20 @@ Assert-SomniumProfile 'not loaded' @($target,$preloader)
 Assert-SomniumProfile 'multiple Somnium.dll copies in active profile' @($target,$preloader,'--reason')
 Rename-Item -LiteralPath "$lab\$manual\plugins\duplicate" -NewName 'duplicate.disabled'
 Assert-SomniumProfile "$folder\native\Somnium.Native.dll" @($target,$preloader)
+# Restrict enumeration of this fixture's empty sibling only. Restore it even on failure.
+$unreadable = (New-Item -ItemType Directory -Path "$lab\$manual\plugins\unrelated").FullName
+$before = Get-Acl -LiteralPath $unreadable
+$restricted = Get-Acl -LiteralPath $unreadable
+$restricted.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+    [Security.Principal.WindowsIdentity]::GetCurrent().User, 'ListDirectory', 'Deny'))
+try {
+    Set-Acl -LiteralPath $unreadable -AclObject $restricted
+    try {
+        [void][IO.Directory]::GetFileSystemEntries($unreadable)
+        throw 'Fixture did not block directory reads'
+    } catch [UnauthorizedAccessException] {}
+    Assert-SomniumProfile "$folder\native\Somnium.Native.dll" @($target,$preloader)
+} finally { Set-Acl -LiteralPath $unreadable -AclObject $before }
 Assert-SomniumProfile "profile\$relative" @($target,$active)
 'PASS - profile isolation, disabled, malformed, incomplete, flat, nested, custom and duplicate installs.'
 } finally {

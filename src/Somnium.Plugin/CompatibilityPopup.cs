@@ -99,7 +99,7 @@ internal sealed class CompatibilityPopup : IDisposable
             RectFill(0, 0, 520, 196, new Color32(22, 23, 26, 251));
             RectFill(0, 0, 520, 4, Accent);
             Label(26, 16, 300, 24, "S O M N I U M", 14, Accent, true);
-            bool installed = _notice.Visible == CompatibilityIssue.Installed;
+            bool installed = _notice.Visible == CompatibilityIssue.Installed || _notice.Visible == CompatibilityIssue.Updated;
             if (!installed) GUI.DrawTexture(new Rect(26, 56, 34, 30), _warning);
             float left = installed ? 26 : 74;
             Label(left, 44, 498 - left, 48, _title, 23, Color.white, true);

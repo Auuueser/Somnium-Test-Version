@@ -16,7 +16,8 @@ public enum CompatibilityIssue
     InstallFailed = 128,
     ProxyInactive = 256,
     Incomplete = 512,
-    Outdated = 1024
+    Outdated = 1024,
+    Updated = 2048
 }
 
 public sealed class CompatibilityNotice
@@ -33,11 +34,14 @@ public sealed class CompatibilityNotice
         var issues = CompatibilityIssue.None;
         if (enabled && frameGeneration && setup == ProxySetup.Outdated)
             issues = CompatibilityIssue.Outdated;
-        else if (setup != ProxySetup.None && ProxyInstaller.Requested(enabled, frameGeneration, flags))
+        else if (enabled && frameGeneration && setup != ProxySetup.None &&
+            (ProxyInstaller.Requested(enabled, frameGeneration, flags) ||
+             (flags & SomniumStatusFlags.ProxyActive) != 0))
         {
             issues = setup switch
             {
                 ProxySetup.Installed => CompatibilityIssue.Installed,
+                ProxySetup.Updated => CompatibilityIssue.Updated,
                 ProxySetup.Conflict => CompatibilityIssue.ProxyConflict,
                 ProxySetup.AlreadyPresent => CompatibilityIssue.ProxyInactive,
                 ProxySetup.Incomplete => CompatibilityIssue.Incomplete,
@@ -88,13 +92,17 @@ public sealed class CompatibilityNotice
             return chinese ? ("帧生成组件版本不同", "请按说明更新 d3d11.dll。现有文件已保留。") :
                 ("Frame generation version differs", "See the update guide. The existing d3d11.dll was kept.");
 
+        if (Visible == CompatibilityIssue.Updated)
+            return chinese ? ("帧生成组件已更新", "请重启游戏一次，让新版本生效。") :
+                ("Frame generation updated", "Restart the game once to use the new version.");
+
         if (Visible == CompatibilityIssue.Installed)
             return chinese ? ("帧生成组件已安装", "请重启游戏一次，即可启用帧生成。") :
                 ("Frame generation installed", "Restart the game once to enable frame generation.");
 
         if (Visible == CompatibilityIssue.ProxyConflict)
-            return chinese ? ("已保留原有 d3d11.dll", "游戏目录中已有同名文件。帧生成未启用。") :
-                ("Existing d3d11.dll kept", "File conflict. Frame generation is off.");
+            return chinese ? ("已保留原有组件", "无法确认文件来源，请查看 BepInEx/LogOutput.log。") :
+                ("Existing files kept", "Could not verify files. Check BepInEx/LogOutput.log.");
 
         if (Visible == CompatibilityIssue.ProxyInactive)
             return chinese ? ("帧生成组件未加载", "请在 BepInEx/LogOutput.log 搜索 Somnium.FG.Setup。") :

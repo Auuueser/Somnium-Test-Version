@@ -33,6 +33,14 @@ Extract the contents of the ZIP's `plugins` directory to `BepInEx/plugins/Somniu
 <a id="cleanup"></a>
 ## 更新与卸载 / Update or uninstall
 
+安装、升级、修复或卸载遇到问题时，搜索 `[Somnium.FG.Setup]`。先看当前配置的 `BepInEx/LogOutput.log`。插件无法启动或退出后的清理出错时，再看 `%LOCALAPPDATA%\Somnium\Setup.log`。自动修复会注明具体文件和结果。正常安装和升级不新增警告。
+
+Search for `[Somnium.FG.Setup]` in the profile's `BepInEx/LogOutput.log` for setup issues and repairs. For early startup and post-exit cleanup failures, also check `%LOCALAPPDATA%\Somnium\Setup.log`. Successful repairs identify the missing files. Normal installs and upgrades add no warnings.
+
+更新模组后启用帧生成，按提示重启游戏一次。Somnium 只升级能核对来源的已知旧版。组件或清理脚本缺失时会按安装记录修复。如果只有安装记录丢失，需要组件和脚本均与已知版本一致才能重建。其他配置在下次启动时重新登记。手动复制的单独 DLL 或来源不明的文件会保留。
+
+After updating the mod, enable Frame Generation and restart once when prompted. Somnium upgrades verified previous builds and repairs missing components or cleanup scripts using the receipt. A lost receipt can be rebuilt from a matching known component and script pair. Other profiles register again on their next launch. Standalone manual installations and unknown files are left untouched.
+
 卸载所有已登记配置中的 Somnium 后，启动并退出游戏一次。自动安装的组件会在退出约 5 秒后清理。仍有 Somnium 主文件、核心库或原生库（含临时禁用的副本）时会保留组件。无需常驻程序。
 
 After uninstalling Somnium from all registered profiles, launch and exit the game once. Cleanup runs about five seconds after exit and stops if a Somnium plugin, core or native DLL remains, including disabled copies. No persistent background process is required.

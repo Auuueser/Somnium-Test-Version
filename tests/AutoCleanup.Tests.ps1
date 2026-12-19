@@ -13,6 +13,9 @@ $helper = Join-Path $lab 'Somnium.Uninstall.ps1'
 $first = Join-Path $lab 'first\BepInEx\plugins\Somnium.dll'
 $second = Join-Path $lab 'second\Somnium.dll'
 $gate = Join-Path $lab 'exit'
+$previousLocal = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = $lab
+$setupLog = "$lab\Somnium\Setup.log"
 function Start-Fixture {
     [IO.File]::Delete($gate)
     [IO.File]::Delete("$lab\ready")
@@ -67,6 +70,22 @@ class Game {
     [IO.Directory]::Delete("$lab\second")
     Start-Sleep -Seconds 7
     Assert-Preserved
+    # Moving a parent folder, or disabling the whole mod, must protect the component.
+    $disabledParent = Join-Path (Split-Path $first) 'SomeMod.disabled\nested'
+    [IO.Directory]::CreateDirectory($disabledParent) | Out-Null
+    $disabledPlugin = Join-Path $disabledParent 'Somnium.dll'
+    [IO.File]::WriteAllText($disabledPlugin, 'disabled')
+    $running = Start-Fixture
+    try {
+        $exclusive = [IO.File]::Open($helper, 'Open', 'Read', 'None')
+        $exclusive.Dispose()
+    } finally { Stop-Fixture $running }
+    try {
+        & "$root\scripts\Remove-SomniumProxy.ps1" -GameDir $lab -WhatIf
+        throw 'Manual cleanup missed the disabled folder'
+    } catch { if ($_.Exception.Message -notlike '*Still in use*') { throw } }
+    [IO.File]::Delete($disabledPlugin)
+    if (Test-Path $setupLog) { throw 'Disabled profiles generated a setup warning' }
     # A changed script must never be launched, even with a matching edited receipt.
     $original = [IO.File]::ReadAllBytes($helper)
     [IO.File]::AppendAllText($helper, [Environment]::NewLine + '# changed')
@@ -79,6 +98,9 @@ class Game {
         $exclusive = [IO.File]::Open($helper, 'Open', 'Read', 'None')
         $exclusive.Dispose()
     } finally { Stop-Fixture $running }
+    if (!(Test-Path $setupLog) -or !(Select-String -LiteralPath $setupLog -SimpleMatch '[Somnium.FG.Setup]' -Quiet)) {
+        throw 'Changed script and receipt were not logged'
+    }
     [IO.File]::WriteAllBytes($helper, $original)
     [IO.File]::WriteAllLines($record, [string[]]$receipt)
     $running = Start-Fixture
@@ -116,6 +138,7 @@ class Game {
     if ([IO.File]::ReadAllText($other) -ne 'unrelated') { throw 'Shared plugin directory changed' }
     Write-Host 'PASS - shared, disabled, reinstalled, changed script/receipt and last profile removed on exit.'
 } finally {
+    $env:LOCALAPPDATA = $previousLocal
     if ((Split-Path -Parent $lab) -eq "$root\artifacts" -and (Split-Path -Leaf $lab) -match '^cleanup-test-[0-9a-f]{32}$') {
         Remove-Item -LiteralPath $lab -Recurse -Force
     }

@@ -23,7 +23,11 @@ function Assert-Refused([scriptblock]$Action, [string]$Reason) {
     throw "Expected failure: $Reason"
 }
 function Invoke-TestDeploy {
-    & $scriptPath -GameDir $game -ProfileDir $profile @args 6>$null
+    $original = $env:LOCALAPPDATA
+    try {
+        $env:LOCALAPPDATA = $lab
+        & $scriptPath -GameDir $game -ProfileDir $profile @args 6>$null
+    } finally { $env:LOCALAPPDATA = $original }
 }
 
 [void][IO.Directory]::CreateDirectory($game)
@@ -96,6 +100,9 @@ Assert-Contents $dll 'bundled proxy'
 Remove-Item -LiteralPath $second
 Write-Fixture $dll 'replacement'
 Assert-Refused { Invoke-TestDeploy -UninstallProxy } 'has changed'
+if (!(Select-String -LiteralPath "$lab\Somnium\Setup.log" -SimpleMatch 'd3d11.dll has changed' -Quiet)) {
+    throw 'Missing cleanup failure diagnostic'
+}
 Assert-Contents $dll 'replacement'
 Write-Fixture $dll 'bundled proxy'
 Invoke-TestDeploy -UninstallProxy

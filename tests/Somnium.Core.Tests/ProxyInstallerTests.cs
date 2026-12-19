@@ -12,6 +12,7 @@ public sealed class ProxyInstallerTests : IDisposable
     private string Plugin => Path.Combine(_root.FullName, "profile", "Somnium.dll");
     private string Record => Path.Combine(_root.FullName, "Somnium.d3d11.install");
     private string Target => Path.Combine(_root.FullName, "d3d11.dll");
+    private string Helper => Path.Combine(_root.FullName, "Somnium.Uninstall.ps1");
 
     public ProxyInstallerTests() => File.WriteAllText(Exe, "game");
     public void Dispose() => _root.Delete(true);
@@ -33,6 +34,85 @@ public sealed class ProxyInstallerTests : IDisposable
         Assert.Equal(ProxySetup.AlreadyPresent, Install());
         Assert.Equal(2020, File.GetLastWriteTimeUtc(Target).Year);
         Assert.Empty(_root.GetFiles("*.tmp"));
+    }
+
+    [Fact]
+    public void ReportOnlyConflictsAndRepairs()
+    {
+        ProxySetup Run(out string issue) => ProxyInstaller.Install(Exe, new MemoryStream(_payload),
+            Plugin, new MemoryStream(new byte[] { 10, 20 }), out issue);
+        Assert.Equal(ProxySetup.Installed, Run(out var message));
+        Assert.Empty(message);
+        Assert.Equal(ProxySetup.AlreadyPresent, Run(out message));
+        Assert.Empty(message);
+        File.Delete(Helper);
+        Assert.Equal(ProxySetup.AlreadyPresent, Run(out message));
+        Assert.Contains("Somnium.Uninstall.ps1 missing", message);
+        File.Delete(Record);
+        Run(out message);
+        Assert.Contains("Somnium.d3d11.install missing", message);
+        File.Delete(Target);
+        Assert.Equal(ProxySetup.Installed, Run(out message));
+        Assert.Contains("d3d11.dll missing", message);
+        Assert.Contains("automatically repaired", message);
+        File.WriteAllText(Target, "foreign");
+        Assert.Equal(ProxySetup.Conflict, Run(out message));
+        Assert.Contains("preserved", message);
+    }
+
+    [Fact]
+    public void MissingComponentCanBeReinstalledWithoutDroppingAnotherProfile()
+    {
+        Assert.Equal(ProxySetup.Installed, Install());
+        using var source = new MemoryStream(_payload);
+        var other = Path.Combine(_root.FullName, "other", "Somnium.dll");
+        ProxyInstaller.RegisterProfile(Exe, other, source);
+        File.Delete(Target);
+        Assert.Equal(ProxySetup.Installed, Install());
+        Assert.Contains(other, File.ReadAllLines(Record));
+        Assert.Equal(_payload, File.ReadAllBytes(Target));
+        File.Delete(Helper);
+        Assert.Equal(ProxySetup.AlreadyPresent, Install());
+        Assert.Equal(new byte[] { 10, 20 }, File.ReadAllBytes(Helper));
+        Assert.Contains(other, File.ReadAllLines(Record));
+    }
+
+    [Fact]
+    public void RebuildRecordOnlyForMatchingPair()
+    {
+        File.WriteAllBytes(Target, _payload);
+        Assert.Equal(ProxySetup.AlreadyPresent, Install());
+        Assert.False(File.Exists(Record));
+        File.WriteAllBytes(Helper, new byte[] { 10, 20 });
+        Assert.Equal(ProxySetup.AlreadyPresent, Install());
+        Assert.Contains(Plugin, File.ReadAllLines(Record));
+    }
+
+    [Fact]
+    public void ChangedFilesOrMismatchedLocationPreventRepair()
+    {
+        Install();
+        string snapshot = File.ReadAllText(Record);
+        File.WriteAllText(Helper, "third party");
+        File.Delete(Target);
+        Assert.Equal(ProxySetup.Conflict, Install());
+        Assert.Equal("third party", File.ReadAllText(Helper));
+        Assert.False(File.Exists(Target));
+        Assert.Equal(snapshot, File.ReadAllText(Record));
+        File.Delete(Helper);
+        File.WriteAllText(Record, snapshot.Replace(Target, Target + ".other"));
+        Assert.Throws<IOException>(() => Install());
+        Assert.False(File.Exists(Target));
+        Assert.False(File.Exists(Helper));
+    }
+
+    [Fact]
+    public void UpgradeNoticeAlsoAppearsWhenPreviousProxyIsStillLoaded()
+    {
+        var status = new SomniumRuntimeStatus { StatusFlags = (uint)SomniumStatusFlags.ProxyActive };
+        var notice = new CompatibilityNotice();
+        for (int i = 0; i < 2; i++) notice.Observe(true, false, true, default, true, status, ProxySetup.Updated);
+        Assert.Equal(CompatibilityIssue.Updated, notice.Visible);
     }
 
     [Fact]
@@ -163,6 +243,7 @@ public sealed class ProxyInstallerTests : IDisposable
     [InlineData(ProxySetup.Incomplete, CompatibilityIssue.Incomplete)]
     [InlineData(ProxySetup.Outdated, CompatibilityIssue.Outdated)]
     [InlineData(ProxySetup.Installed, CompatibilityIssue.Installed)]
+    [InlineData(ProxySetup.Updated, CompatibilityIssue.Updated)]
     [InlineData(ProxySetup.Conflict, CompatibilityIssue.ProxyConflict)]
     [InlineData(ProxySetup.Failed, CompatibilityIssue.InstallFailed)]
     [InlineData(ProxySetup.AlreadyPresent, CompatibilityIssue.ProxyInactive)]

@@ -11,6 +11,7 @@
 #include <memory>
 
 void ScheduleSomniumCleanup() noexcept;
+void LogSetupFailure(const char* reason, DWORD error) noexcept;
 
 namespace {
 
@@ -84,6 +85,7 @@ std::wstring FindProfileNative(const std::wstring& root)
 
     std::vector<std::wstring> pending{plugins};
     std::wstring folder;
+    DWORD skipped = ERROR_SUCCESS;
     while (!pending.empty())
     {
         auto path = std::move(pending.back());
@@ -95,7 +97,9 @@ std::wstring FindProfileNative(const std::wstring& root)
         {
             const DWORD error = GetLastError();
             if (error == ERROR_FILE_NOT_FOUND) continue;
-            return Unavailable("cannot read plugin tree", error);
+            if (path == plugins) return Unavailable("cannot read plugin root", error);
+            skipped = error;
+            continue;
         }
         std::unique_ptr<void, decltype(&FindClose)> search(h, FindClose);
         do
@@ -114,11 +118,19 @@ std::wstring FindProfileNative(const std::wstring& root)
             }
         } while (FindNextFileW(h, &entry));
         const DWORD error = GetLastError();
-        if (error != ERROR_NO_MORE_FILES) return Unavailable("incomplete plugin scan", error);
+        if (error != ERROR_NO_MORE_FILES)
+        {
+            if (path == plugins) return Unavailable("incomplete plugin root scan", error);
+            skipped = error;
+        }
     }
+    if (folder.empty() && skipped) return Unavailable("Somnium.dll not found, unreadable subfolder", skipped);
     if (folder.empty()) return Unavailable("Somnium.dll not found in active profile");
     if (!FileExistsW(folder + L"\\Somnium.Core.dll"))
+    {
+        LogSetupFailure("Somnium.Core.dll missing or linked", 0);
         return Unavailable("Somnium.Core.dll missing or linked");
+    }
     const auto native = folder + L"\\native";
     if (LocalDirectory(native) && FileExistsW(native + L"\\Somnium.Native.dll"))
         return native + L"\\Somnium.Native.dll";
