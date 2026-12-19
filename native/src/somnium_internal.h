@@ -411,6 +411,7 @@ public:
     int32_t SetNameplateRects(const uint32_t* rects4xN, uint32_t count);
 
     void NotifySwapChainMetrics(uint32_t w, uint32_t h, DXGI_FORMAT fmt, uint32_t buffers, bool allowTearing);
+    ULONG DropSwapChainReference(std::atomic<ULONG>& references);
     void ReleasePrimarySwapChain() { primarySwapChainClaimed_.store(false); }
     void RecordPresentFps();
     void Shutdown();
@@ -439,6 +440,9 @@ private:
 
     std::mutex initMutex_;
     std::atomic<bool> primarySwapChainClaimed_{ false };
+    std::mutex primaryMutex_;
+    HWND primaryWindow_ = nullptr;
+    IDXGISwapChain4* primaryChain_ = nullptr; // Non-owning, protected through final Release.
     bool initialized_ = false;
     bool proxyActive_ = false;
     bool useD3D11On12_ = false;

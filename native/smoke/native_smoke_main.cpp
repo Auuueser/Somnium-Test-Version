@@ -707,12 +707,32 @@ int main(int argc, char** argv)
                     dev11.Get(), hwnd, &extraDesc, nullptr, nullptr, &extra);
                 std::printf("  Secondary request on main HWND: hr=0x%08X\n", static_cast<unsigned>(extraHr));
                 SomniumRuntimeStatus status{};
-                if (Somnium_GetRuntimeStatus(&status) != 0 ||
+                if (extra.Get() == swapChain.Get() || Somnium_GetRuntimeStatus(&status) != 0 ||
                     !(status.statusFlags & SOMNIUM_STATUS_FSR_FRAMEGEN_READY))
                 {
                     std::puts("[FAIL] Secondary request disabled primary frame generation.");
                     return 7;
                 }
+                extra.Reset();
+                // The Unity exclusive-mode request uses the same HWND and
+                // size as the game but different buffering and colour space.
+                extraDesc.BufferUsage |= DXGI_USAGE_SHADER_INPUT;
+                extraDesc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+                DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen{};
+                fullscreen.Windowed = TRUE;
+                fullscreen.RefreshRate = { 165, 1 };
+                for (int attempt = 0; attempt < 3; ++attempt)
+                {
+                    hr = factory2->CreateSwapChainForHwnd(dev11.Get(), hwnd,
+                        &extraDesc, &fullscreen, nullptr, &extra);
+                    if (FAILED(hr) || extra.Get() != swapChain.Get())
+                    {
+                        std::puts("[FAIL] Unity exclusive output bypassed frame generation.");
+                        return 7;
+                    }
+                    extra.Reset();
+                }
+                std::puts("[PASS] Unity exclusive mode retains the primary output.");
             }
             continue;
         }

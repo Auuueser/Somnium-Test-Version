@@ -79,9 +79,9 @@ public:
 
     ULONG STDMETHODCALLTYPE Release() override
     {
-        ULONG c = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        ULONG c = runtime_->DropSwapChainReference(refCount_);
         // Keep in-flight buffers alive on a stalled device rather than freeing them.
-        if (c == 0 && WaitCopyGpu())
+        if (c == 0 && FinishPendingDrain() && WaitCopyGpu())
         {
             auto* runtime = runtime_;
             // Detach callbacks while the underlying chain is still alive.
@@ -131,6 +131,7 @@ public:
             return E_POINTER;
         *ppSurface = nullptr;
 
+        if (servicingWindow_) return DXGI_ERROR_WAS_STILL_DRAWING;
         std::lock_guard<std::mutex> lock(mutex_);
         if (!unityBackBufferD3D11_)
         {
@@ -142,8 +143,9 @@ public:
 
     HRESULT STDMETHODCALLTYPE SetFullscreenState(BOOL Fullscreen, IDXGIOutput* pTarget) override
     {
+        if (servicingWindow_) return DXGI_ERROR_WAS_STILL_DRAWING;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!WaitCopyGpu() || (runtime_ && !runtime_->FrameGen().OnBeforeResize()))
+        if (!PrepareDisplayChange())
             return DXGI_ERROR_WAS_STILL_DRAWING;
         return inner_->SetFullscreenState(Fullscreen, pTarget);
     }
@@ -160,8 +162,9 @@ public:
 
     HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT BufferCount, UINT Width, UINT Height, DXGI_FORMAT NewFormat, UINT SwapChainFlags) override
     {
+        if (servicingWindow_) return DXGI_ERROR_WAS_STILL_DRAWING;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!WaitCopyGpu() || (runtime_ && !runtime_->FrameGen().OnBeforeResize()))
+        if (!PrepareDisplayChange())
             return DXGI_ERROR_WAS_STILL_DRAWING;
 
         ReleaseBridgedBackBuffer();
@@ -290,6 +293,58 @@ public:
     }
 
 private:
+    // In exclusive mode the SDK's last Present can synchronously message
+    // Unity's window. Don't block that window thread inside the SDK drain.
+    inline static thread_local bool servicingWindow_ = false;
+
+    static DWORD WINAPI DrainFrameGeneration(void* engine)
+    {
+        return static_cast<FsrFrameGenEngine*>(engine)->OnBeforeResize() ? 1 : 0;
+    }
+
+    // A slow driver may outlive a resize request. Keep the chain alive and
+    // reject overlapping work until the worker has actually finished.
+    bool FinishPendingDrain()
+    {
+        if (!pendingDrain_) return true;
+        if (WaitForSingleObject(pendingDrain_, 0) != WAIT_OBJECT_0) return false;
+        DWORD status = 0;
+        bool ok = GetExitCodeThread(pendingDrain_, &status) && status == 1;
+        CloseHandle(pendingDrain_);
+        pendingDrain_ = nullptr;
+        if (!ok) runtime_->ReportRenderFailure(-6);
+        return ok;
+    }
+
+    bool PrepareDisplayChange()
+    {
+        if (!FinishPendingDrain() || !WaitCopyGpu()) return false;
+        auto& fg = runtime_->FrameGen();
+        HWND hwnd = nullptr;
+        if (!fg.IsActivelyGenerating() || FAILED(inner_->GetHwnd(&hwnd)) || !hwnd ||
+            GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId())
+            return fg.OnBeforeResize();
+
+        pendingDrain_ = CreateThread(nullptr, 0, DrainFrameGeneration, &fg, 0, nullptr);
+        if (!pendingDrain_) return false;
+        servicingWindow_ = true;
+        const auto start = GetTickCount64();
+        constexpr DWORD timeoutMs = 4000;
+        for (ULONGLONG elapsed = 0; elapsed < timeoutMs; elapsed = GetTickCount64() - start)
+        {
+            DWORD result = MsgWaitForMultipleObjectsEx(1, &pendingDrain_,
+                timeoutMs - static_cast<DWORD>(elapsed), QS_SENDMESSAGE, 0);
+            if (result != WAIT_OBJECT_0 + 1) break;
+            // Service sent messages only. Leave queued input to Unity.
+            MSG msg{};
+            PeekMessageW(&msg, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        }
+        servicingWindow_ = false;
+        if (FinishPendingDrain()) return true;
+        LogWarn("Frame generation still busy during a display change.");
+        return false;
+    }
+
     // With only a DX12 swap chain, the RX 7900 XTX renders Unity's DX11 work
     // considerably more slowly. Keeping a small composition chain on the actual
     // DX11 device restores throughput. It has no window or visual, is never
@@ -559,7 +614,9 @@ private:
 
     HRESULT PresentInternal(UINT syncInterval, UINT flags, const DXGI_PRESENT_PARAMETERS* presentParams)
     {
+        if (servicingWindow_) return DXGI_ERROR_WAS_STILL_DRAWING;
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!FinishPendingDrain()) return DXGI_ERROR_WAS_STILL_DRAWING;
 
         if ((flags & DXGI_PRESENT_TEST) != 0)
         {
@@ -764,6 +821,7 @@ private:
 
     std::atomic<ULONG> refCount_{ 1 };
     std::mutex mutex_;
+    HANDLE pendingDrain_ = nullptr;
     SomniumRuntime* runtime_ = nullptr;
     ComPtr<IDXGISwapChain4> inner_;
     DXGI_SWAP_CHAIN_DESC1 desc_{};

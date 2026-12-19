@@ -8,6 +8,7 @@
 - 减少 Radeon 显卡开启帧生成时的帧率损失。
 - 减少逐帧内存分配，优化 Radeon 补帧在负载变化后的恢复速度。
 - 修复额外的画面输出请求可能导致帧生成停止的问题。
+- 修复独占全屏绕过帧生成的问题，切窗或截图返回后可继续补帧。
 - 在 `Esc` 菜单新增「异步计算」，默认关闭。
 - 默认解除游戏限帧，可在 `Esc` 菜单恢复。
 - 默认优先接管游戏分辨率，兼容 FixCameraResolution 和 HDLethalCompany。
@@ -21,6 +22,7 @@
 - Reduced rendering overhead with Frame Generation on Radeon GPUs.
 - Reduced per-frame allocations and improved Radeon frame pacing recovery after load changes.
 - Fixed Frame Generation stopping when a secondary swap chain was requested.
+- Fixed Frame Generation in exclusive fullscreen and after returning from screenshots or switching windows.
 - Added Async compute to the `Esc` menu. Off by default.
 - Unlocked gameplay FPS by default. Restore the game limit from the `Esc` menu.
 - Somnium takes priority over FixCameraResolution and HDLethalCompany for gameplay resolution by default.

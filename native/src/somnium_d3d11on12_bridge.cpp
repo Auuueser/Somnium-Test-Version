@@ -716,6 +716,19 @@ HRESULT SomniumRuntime::HandleD3D11CreateDeviceAndSwapChain(
     return S_OK;
 }
 
+ULONG SomniumRuntime::DropSwapChainReference(std::atomic<ULONG>& references)
+{
+    // Serialize the last Release with the extra AddRef on a mode change.
+    std::lock_guard<std::mutex> lock(primaryMutex_);
+    ULONG count = references.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (!count)
+    {
+        primaryWindow_ = nullptr;
+        primaryChain_ = nullptr;
+    }
+    return count;
+}
+
 HRESULT SomniumRuntime::CreateProxiedSwapChainForHwnd(
     IDXGIFactory2* realFactory,
     HWND hwnd,
@@ -727,10 +740,26 @@ HRESULT SomniumRuntime::CreateProxiedSwapChainForHwnd(
     if (RenderError() || !realFactory || !desc || !outSwapChain || !d3d12Queue_)
         return E_INVALIDARG;
 
-    // Both DXGI entry points share one FG engine. Additional swap chains
-    // must use the original DX11 call, even if they target the same HWND.
+    // Unity keeps a second, single-buffer sRGB chain for exclusive mode.
+    // Reuse the primary output for that request only. Independent windows
+    // and capture surfaces must never take over the frame generation engine.
     if (primarySwapChainClaimed_.exchange(true))
     {
+        std::lock_guard<std::mutex> lock(primaryMutex_);
+        if (primaryChain_ && hwnd == primaryWindow_ && fullscreenDesc && !restrictToOutput &&
+            desc->SwapEffect == DXGI_SWAP_EFFECT_DISCARD && desc->BufferCount == 1 &&
+            desc->Flags == DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH &&
+            desc->BufferUsage == (DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT) &&
+            desc->SampleDesc.Count == 1 && !desc->Stereo &&
+            desc->Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
+            swapChainFormat_.load() == DXGI_FORMAT_R8G8B8A8_UNORM &&
+            desc->Width == swapChainW_.load() && desc->Height == swapChainH_.load())
+        {
+            primaryChain_->AddRef();
+            *outSwapChain = primaryChain_;
+            LogInfo("Unity exclusive mode reusing the frame generation swap chain.");
+            return S_OK;
+        }
         LogInfo("Secondary swap chain left on DX11, preserving the primary output.");
         return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
     }
@@ -809,6 +838,12 @@ HRESULT SomniumRuntime::CreateProxiedSwapChainForHwnd(
         return hr;
     }
 
+    if (fgWrapped)
+    {
+        std::lock_guard<std::mutex> lock(primaryMutex_);
+        primaryWindow_ = hwnd;
+        primaryChain_ = proxySc.Get();
+    }
     claim.runtime = nullptr; // The proxy owns the claim until its final Release.
     *outSwapChain = proxySc.Detach();
     return S_OK;
